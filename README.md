@@ -167,15 +167,30 @@ session its action is `resume`), so Live keeps a small plug-in guard driven
 by the home charger box (`sensor.*_charger_mode`), which is always online
 and reports in near real time:
 
-- On the **plug-in edge** (the box leaves `disconnected`) a **120 s grace
+- On the **plug-in edge** (the box leaves `disconnected`) a **5 min grace
   window** starts.
 - Charging that **appears inside the grace window, outside any planned
-  session**, is treated as the car's **auto-start** and is **stopped once**
-  (car charge switch off, logged in the logbook).
+  session**, is treated as the car's **auto-start** and is **stopped until
+  it sticks** (car charge switch off, logged in the logbook). The very
+  first `turn_off` is sent **unconditionally** — never gated on the car's
+  own charge switch, which may still read `off` from cloud lag while the
+  car is actually charging (the box is the proof).
+- If the stop **did not stick** (rejected command, or the switch has not
+  synced yet), the guard **retries for up to 10 minutes**, re-checking the
+  box every **60 s** instead of waiting for the next state-change event or
+  the 15-minute periodic tick: switch `on` → stop again, switch `off` →
+  all good (nothing sent), unreadable → best-effort try. After 10 minutes
+  the retries end and the charge is left alone.
 - Charging that appears **after the window** is treated as a **manual user
   start**: `manual_override` (a plan-sensor attribute) is set and the
   integration **backs off entirely** — the plan still previews, but no
   `stop` is executed.
+- A charge that ran **inside a planned session** is remembered as the plan's
+  own (`plan_charge`), so a charger that keeps running when the window
+  closes is **stopped like the plan wants** — it is never misread as a
+  manual start at the session boundary. The stop retries on the same 60 s
+  beat as an auto-start stop; a manual start made *before* the window keeps
+  its manual flag through the session and is still left alone.
 - The override clears when **charging stops** (`connected_finished`) or the
   **cable is unplugged** — whichever comes first. Control returns to the
   plan.

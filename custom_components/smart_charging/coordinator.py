@@ -61,6 +61,8 @@ from .const import (
     DEFAULT_MIN_DAYS_BETWEEN_FULL,
     DEFAULT_MIN_SOC,
     DEFAULT_PLUG_IN_GRACE_SECONDS,
+    DEFAULT_STOP_RETRY_SECONDS,
+    DEFAULT_STOP_RETRY_TICK_SECONDS,
     DEFAULT_SOC_STALE_HOURS,
     DEFAULT_STATS_SAMPLE_SECONDS,
     DEFAULT_UPDATE_INTERVAL_MINUTES,
@@ -160,8 +162,22 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
         # the planned window is never stopped (the plan says "resume" before
         # the first session). ``_guard`` tracks plug-in edges, the
         # post-plug-in grace window and the manual override (user runs the
-        # show until charging stops or the cable is unplugged).
+        # show until stop/unplug).
         self._guard = helper.ConnectionGuard()
+        # True once this episode has seen a guard stop command (or a
+        # command attempt): the first attempt is sent unconditionally, but
+        # later retries are gated on the car's charge switch ("on" → stop
+        # again, anything else → hold). Cleared on unplug / charge end /
+        # manual-override hand-back (next to the guard state) so every
+        # episode starts fresh.
+        self._guard_stop_sent = False
+        # Short-interval re-check of the box while a stop is still needed
+        # (a pending guard retry or a freshly seen plug-in): the 60 s retry
+        # beat catches a late auto-start and re-issues a stop that did not
+        # stick, instead of waiting for the next state-change event or the
+        # 15-minute periodic tick. Cancelled as soon as the stop sticks (or
+        # its deadline passes) and on unload.
+        self._guard_retry_timer: Optional[CALLBACK_TYPE] = None
         # Latched "warned about the sensor gap" flag: a transient
         # ``unknown``/``unavailable`` box read keeps the guard's last
         # known state (so a later plug-in edge is still detected), but the
@@ -299,6 +315,9 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
         if self._hass_start_unsub is not None:
             self._hass_start_unsub()
             self._hass_start_unsub = None
+        if self._guard_retry_timer is not None:
+            self._guard_retry_timer()
+            self._guard_retry_timer = None
         if self._boundary_timer is not None:
             self._boundary_timer()
             self._boundary_timer = None
@@ -502,6 +521,10 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             # Stale intent dies: a manual override from another mode must
             # never leak in, and an unknown guard state keeps hands off.
             self._guard = helper.connection_guard_reset_on_mode()
+            self._guard_stop_sent = False
+            if self._guard_retry_timer is not None:
+                self._guard_retry_timer()
+                self._guard_retry_timer = None
             # A mode switch starts a fresh guard episode: re-arm the
             # once-per-gap warning so Live warns again if needed.
             self._guard_gap_warned = False
@@ -1026,8 +1049,19 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             return None
         return state.state
 
-    async def _press_stop(self, opts: dict) -> None:
-        """Turn off the car's own charge switch. Shared by all callers."""
+    async def _press_stop(self, opts: dict, force: bool = False) -> bool:
+        """Turn off the car's own charge switch. Shared by all callers.
+
+        Returns True when a ``turn_off`` command was actually sent (or the
+        switch already reads ``off`` and the box agrees nothing is
+        charging), False when nothing was sent or the write failed. The
+        plug-in guard path calls with ``force=True``: the first stop is
+        sent *unconditionally* — never gated on the car's own charge
+        switch, which may still read "off" from cloud lag while the car is
+        actually charging (the box is the proof). Retries are gated
+        elsewhere (see ``_enforce_plug_in_guard``): switch "on" → stop
+        again, switch "off" → all good, nothing sent.
+        """
         car_switch = opts.get(CONF_CAR_CHARGE_SWITCH, "")
         if not car_switch:
             _LOGGER.warning(
@@ -1036,11 +1070,11 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
                 self._mode,
                 self._entry.entry_id,
             )
-            return
-        if self._car_switch_state(car_switch) == "off":
+            return False
+        if not force and self._car_switch_state(car_switch) == "off":
             # Already stopped — a redundant turn_off is a no-op at best and a
             # rejected command at worst; either way there is nothing to do.
-            return
+            return True
         try:
             await self.hass.services.async_call(
                 "switch", "turn_off", {"entity_id": car_switch}, blocking=True
@@ -1050,10 +1084,11 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             # command, ...). Log it — but never let a write failure fail the
             # whole coordinator refresh (which blanks every entity at once).
             _LOGGER.warning("Could not stop charging via %s: %s", car_switch, err)
-            return
+            return False
         # No priming here: the final sample in ``_update_statistics`` (right
         # after this) captures the interval since the last timer read.
         self._logbook_action("stop_charging")
+        return True
 
     async def _enforce_plug_in_guard(self, plan: helper.Plan) -> None:
         """In Live mode, stop a plug-in auto-start outside the planned window.
@@ -1146,11 +1181,16 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             grace_seconds=DEFAULT_PLUG_IN_GRACE_SECONDS,
             plugged_now=plug_now,
             prev_plugged=self._guard.prev_plugged,
+            stop_pending=self._guard.stop_pending,
+            stop_retry_seconds=DEFAULT_STOP_RETRY_SECONDS,
+            plan_charge=self._guard.plan_charge,
         )
         self._guard.prev_mode_state = mode_state
         self._guard.prev_plugged = step.plugged
         self._guard.plug_in_at = step.plug_in_at
         self._guard.manual_override = step.manual_override
+        self._guard.stop_pending = step.stop_pending
+        self._guard.plan_charge = step.plan_charge
         if self._guard.manual_override and not prev_manual_override:
             self._logbook_action("manual_override_outside_plan")
             _LOGGER.info(
@@ -1161,27 +1201,109 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
                 self._mode,
                 self._entry.entry_id,
             )
+        # A pending retry, an unplug / a charge end, or a manual-override
+        # hand-back all end the "stop was already sent" memory: the next
+        # GUARD_STOP is a new episode whose first attempt goes out
+        # unconditionally again.
+        if (
+            self._guard.stop_pending is None
+            or step.plugged is False
+            or not self._guard.manual_override
+            and prev_manual_override
+        ) and step.action != helper.GUARD_STOP:
+            self._guard_stop_sent = False
+        # A fresh plug-in edge (or a still-running charge the box reports)
+        # needs a look soon even without further state changes: the 60 s
+        # retry beat catches a late auto-start and re-issues a stop that
+        # did not stick, instead of waiting for the next state-change event
+        # or the 15-minute periodic tick.
+        self._schedule_guard_retry()
         if step.action == helper.GUARD_STOP:
-            if not self._is_connected(self.options):
-                # Not our car on the home box (away, on a foreign charger, or
-                # another car plugged in): never stop it.
-                self._guard.prev_mode_state = mode_state
-                self._guard.plug_in_at = step.plug_in_at
-                _LOGGER.info(
-                    "Plug-in guard: auto-start outside the plan, but the car "
-                    "does not report as home-and-connected — refusing to "
-                    "stop (mode=%s, entry=%s)",
-                    self._mode,
-                    self._entry.entry_id,
-                )
-                return
-            await self._press_stop(opts)
+            await self._guard_stop_attempt(opts, mode_state)
+
+    def _schedule_guard_retry(self) -> None:
+        """Re-check the box on the 60 s retry beat while a stop is pending.
+
+        Armed exactly while the guard says a stop is still needed
+        (``stop_pending`` set — an auto-start that has not stuck yet, or a
+        charge the box still reports). Never runs the callback twice: a
+        live timer is left alone. The timer single-fires per tick; each
+        visit re-arms it while the guard still asks for it, and the guard
+        state itself dies with the charge, the cable, or the retry
+        deadline — so the beat stops on its own.
+        """
+        if self._guard_retry_timer is not None:
+            return
+        if self._guard.stop_pending is None:
+            return
+        if self.now >= self._guard.stop_pending:
+            return
+        self._guard_retry_timer = ha_event.async_track_point_in_utc_time(
+            self.hass,
+            self._on_guard_retry,
+            dt_util.as_utc(self.now)
+            + timedelta(seconds=DEFAULT_STOP_RETRY_TICK_SECONDS),
+        )
+
+    async def _on_guard_retry(self, _point_in_time: Any) -> None:
+        """A guard retry beat passed — re-read the box and re-evaluate."""
+        self._guard_retry_timer = None
+        await self.async_request_refresh()
+
+    async def _guard_stop_attempt(self, opts: dict, mode_state: str) -> None:
+        """Execute one guard stop: the first attempt always, retries gated.
+
+        The very first attempt (nothing sent yet in this episode) is sent
+        *unconditionally* — the car's charge switch is never consulted: it
+        may still read "off" from cloud lag while the car is actually
+        charging (the box is the proof). Once an attempt has been sent, the
+        switch decides whether another command is worth sending: "on" →
+        try again, "off" → all good (nothing sent), unreadable →
+        best-effort try. When the retry deadline has passed (or the charge
+        is gone) there is no attempt at all — after that the charge is
+        left alone.
+        """
+        if not self._is_connected(self.options):
+            # Not our car on the home box (away, on a foreign charger, or
+            # another car plugged in): never stop it.
+            self._guard.prev_mode_state = mode_state
             _LOGGER.info(
-                "Plug-in guard: stopped auto-started charge outside the plan "
-                "(mode=%s, entry=%s)",
+                "Plug-in guard: auto-start outside the plan, but the car "
+                "does not report as home-and-connected — refusing to "
+                "stop (mode=%s, entry=%s)",
                 self._mode,
                 self._entry.entry_id,
             )
+            return
+        car_switch = opts.get(CONF_CAR_CHARGE_SWITCH, "")
+        first_attempt = not self._guard_stop_sent
+        switch_state = self._car_switch_state(car_switch) if car_switch else "on"
+        if not first_attempt and switch_state != "on":
+            # A stop was already attempted in this episode. The car reports
+            # stopped already ("off") — or nothing readable yet that proves
+            # otherwise: hold the beat, send nothing.
+            _LOGGER.info(
+                "Plug-in guard: box still shows a charge but %s reads %r — "
+                "holding the stop (mode=%s, entry=%s)",
+                car_switch,
+                switch_state,
+                self._mode,
+                self._entry.entry_id,
+            )
+            return
+        sent = await self._press_stop(opts, force=True)
+        self._guard_stop_sent = True
+        if self._guard.plan_charge:
+            what = "planned-session charge whose window just closed"
+        else:
+            what = "auto-started charge outside the plan"
+        _LOGGER.info(
+            "Plug-in guard: %s %s (mode=%s, entry=%s)",
+            "stopped" if sent else "could not stop",
+            what,
+            self._mode,
+            self._entry.entry_id,
+        )
 
     async def _maybe_act(self, plan: helper.Plan, opts: dict) -> None:
         """In Live mode, drive the car's charge switch toward the desired next action.

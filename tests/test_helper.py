@@ -38,6 +38,11 @@ def _now(hour: float = 0) -> datetime:
     return datetime(2026, 9, 17, hours, mins, tzinfo=UTC)
 
 
+def _midnight_next_day() -> datetime:
+    """Next-day midnight relative to ``_now()`` (for session-close scenarios)."""
+    return _now(0) + timedelta(days=1)
+
+
 def _day_night_prices(
     days: int = 14,
     night: float = 0.8,
@@ -1307,6 +1312,594 @@ def test_session_boundaries_still_future_only():
     assert all(b > BASE for b in bounds)
     assert bounds == sorted(bounds)
     assert plan.sessions[-1].end in bounds
+
+
+# ---------------------------------------------------------------------------
+# Stop retries: a stop that has not stuck keeps being re-issued
+# ---------------------------------------------------------------------------
+
+
+def test_stop_retry_deadline_arms_on_first_stop():
+    plugged = _now(12)
+    step = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=plugged,
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    assert step.action == helper.GUARD_STOP
+    assert step.stop_pending == plugged + timedelta(seconds=600)
+
+
+def test_stop_retry_keeps_stopping_past_grace():
+    # A rejected command or a cloud-lagged charge switch must not turn an
+    # auto-start into an "untouchable" charge: as long as the retry deadline
+    # is alive the stop is re-issued even after the grace window (300 s).
+    plugged = _now(12)
+    first = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=plugged,
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    assert first.action == helper.GUARD_STOP
+    later = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=plugged + timedelta(minutes=6),
+        in_session=False,
+        plug_in_at=first.plug_in_at,
+        manual_override=first.manual_override,
+        stop_pending=first.stop_pending,
+    )
+    # 6 min > 5 min grace, but the 10 min retry deadline is alive → stop.
+    assert later.action == helper.GUARD_STOP
+    assert later.stop_pending == first.stop_pending
+
+
+def test_stop_retry_deadline_never_renews():
+    # The deadline is armed once and carried unchanged: after it passes the
+    # charge is left alone (manual), never re-armed by another evaluation.
+    plugged = _now(12)
+    first = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=plugged,
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=plugged + timedelta(minutes=11),
+        in_session=False,
+        plug_in_at=first.plug_in_at,
+        manual_override=first.manual_override,
+        stop_pending=first.stop_pending,
+    )
+    assert last.action == helper.GUARD_NONE
+    assert last.manual_override is True
+    assert last.stop_pending is None
+
+
+def test_stop_retry_clears_when_charge_gone():
+    plugged = _now(12)
+    first = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=plugged,
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+        stop_pending=plugged + timedelta(seconds=600),
+    )
+    done = _guard_step(
+        mode_state="connected_finished",
+        prev_mode_state="connected_charging",
+        now=plugged + timedelta(seconds=90),
+        in_session=False,
+        plug_in_at=first.plug_in_at,
+        manual_override=first.manual_override,
+        stop_pending=first.stop_pending,
+    )
+    assert done.action == helper.GUARD_NONE
+    assert done.stop_pending == first.stop_pending
+    # …and the very next charge (no edge, grace long gone) is manual again —
+    # retries do not grant a second chance to a new episode.
+    again = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=plugged + timedelta(minutes=12),
+        in_session=False,
+        plug_in_at=done.plug_in_at,
+        manual_override=done.manual_override,
+        stop_pending=done.stop_pending,
+    )
+    assert again.action == helper.GUARD_NONE
+    assert again.manual_override is True
+
+
+def test_stop_retry_survives_transient_gap():
+    # A ``None`` reading never acts but keeps the retry armed, so a charge
+    # hiding behind the gap is still stopped once the box reports again.
+    plugged = _now(12)
+    first = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=plugged,
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    gap = _guard_step(
+        mode_state=None,
+        prev_mode_state="connected_charging",
+        now=plugged + timedelta(seconds=30),
+        in_session=False,
+        plug_in_at=first.plug_in_at,
+        manual_override=first.manual_override,
+        stop_pending=first.stop_pending,
+    )
+    assert gap.action == helper.GUARD_NONE
+    assert gap.stop_pending == first.stop_pending
+    back = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=plugged + timedelta(seconds=60),
+        in_session=False,
+        plug_in_at=gap.plug_in_at,
+        manual_override=gap.manual_override,
+        stop_pending=gap.stop_pending,
+    )
+    assert back.action == helper.GUARD_STOP
+
+
+def test_stop_retry_respects_custom_window():
+    plugged = _now(12)
+    step = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=plugged,
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+        stop_retry_seconds=120.0,
+    )
+    assert step.stop_pending == plugged + timedelta(seconds=120)
+
+
+# ---------------------------------------------------------------------------
+# plan_charge: a planned session's own charge is stopped when the window
+# closes — never misread as a manual start
+# ---------------------------------------------------------------------------
+
+
+def test_plan_charge_session_close_stops_instead_of_manual():
+    # The reported bug: two planned hours run, then the charge keeps going
+    # because the guard latches manual_override at the session end. With
+    # plan-cover memory the session's own stop goes out instead.
+    off = _guard_step(
+        mode_state="connected_finished",
+        prev_mode_state="disconnected",
+        now=_now(21),
+        in_session=False,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    assert off.plan_charge is False
+    # The plan window opens and the integration drives the switch: charging
+    # inside the session is latched as a plan-driven episode.
+    started = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=_now(22),
+        in_session=True,
+        plug_in_at=off.plug_in_at,
+        manual_override=off.manual_override,
+        plan_charge=off.plan_charge,
+    )
+    assert started.action == helper.GUARD_NONE
+    assert started.plan_charge is True
+    # Still inside the window: hands off, memory stays.
+    mid = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_now(23),
+        in_session=True,
+        plug_in_at=started.plug_in_at,
+        manual_override=started.manual_override,
+        plan_charge=started.plan_charge,
+    )
+    assert mid.action == helper.GUARD_NONE
+    assert mid.plan_charge is True
+    # The window closes with the charge still on: stop (armed retry),
+    # never a manual classification.
+    closed = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_midnight_next_day(),
+        in_session=False,
+        plug_in_at=mid.plug_in_at,
+        manual_override=mid.manual_override,
+        plan_charge=mid.plan_charge,
+    )
+    assert closed.action == helper.GUARD_STOP
+    assert closed.manual_override is False
+    assert closed.plan_charge is True
+    assert closed.stop_pending == _midnight_next_day() + timedelta(seconds=600)
+
+
+def test_plan_charge_manual_start_before_session_stays_manual():
+    # A user start outside the window keeps manual intent even if the charge
+    # then spans the whole planned session: the session end must NOT kill it.
+    manual = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_now(21),
+        in_session=False,
+        plug_in_at=_now(12),
+        manual_override=False,
+    )
+    assert manual.manual_override is True
+    assert manual.plan_charge is False
+    in_window = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_now(22),
+        in_session=True,
+        plug_in_at=manual.plug_in_at,
+        manual_override=manual.manual_override,
+        plan_charge=manual.plan_charge,
+    )
+    assert in_window.action == helper.GUARD_NONE
+    assert in_window.manual_override is True
+    assert in_window.plan_charge is False
+    closed = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_midnight_next_day(),
+        in_session=False,
+        plug_in_at=in_window.plug_in_at,
+        manual_override=in_window.manual_override,
+        plan_charge=in_window.plan_charge,
+    )
+    assert closed.action == helper.GUARD_NONE
+    assert closed.manual_override is True
+
+
+def test_plan_charge_cleared_when_charge_ends():
+    run = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=_now(22),
+        in_session=True,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    assert run.plan_charge is True
+    done = _guard_step(
+        mode_state="connected_finished",
+        prev_mode_state="connected_charging",
+        now=_now(23),
+        in_session=True,
+        plug_in_at=run.plug_in_at,
+        manual_override=run.manual_override,
+        plan_charge=run.plan_charge,
+    )
+    assert done.action == helper.GUARD_NONE
+    assert done.plan_charge is False
+    # A user start after the plan charge ended is judged on its own: well
+    # past the grace window (12:00 plug-in, next-day 11:00 start) it keeps
+    # manual intent.
+    later = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=_now(11) + timedelta(days=1),
+        in_session=False,
+        plug_in_at=done.plug_in_at,
+        manual_override=done.manual_override,
+        plan_charge=done.plan_charge,
+    )
+    assert later.manual_override is True
+    assert later.plan_charge is False
+
+
+def test_plan_charge_cleared_on_replug():
+    # A fresh plug-in edge starts a clean episode: no plan-cover memory and
+    # no manual flag survive it.
+    run = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="disconnected",
+        now=_now(22),
+        in_session=True,
+        plug_in_at=None,
+        manual_override=False,
+    )
+    assert run.plan_charge is True
+    edge = _guard_step(
+        mode_state="connected_requesting",
+        prev_mode_state="disconnected",
+        now=_now(23),
+        in_session=False,
+        plug_in_at=run.plug_in_at,
+        manual_override=run.manual_override,
+        plan_charge=run.plan_charge,
+    )
+    assert edge.action == helper.GUARD_NONE
+    assert edge.plan_charge is False
+    assert edge.manual_override is False
+    assert edge.plug_in_at == _now(23)
+
+
+def test_plan_charge_stubborn_stop_retries_on_beat():
+    # A stop that does not stick keeps being re-issued on the coordinator's
+    # retry beat (carried deadline, never renewed) instead of flipping to
+    # manual once the window is over.
+    closed = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=_midnight_next_day(),
+        in_session=False,
+        plug_in_at=_now(21),
+        manual_override=False,
+        plan_charge=True,
+    )
+    assert closed.action == helper.GUARD_STOP
+    assert closed.manual_override is False
+    beat = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_midnight_next_day() + timedelta(seconds=60),
+        in_session=False,
+        plug_in_at=closed.plug_in_at,
+        manual_override=closed.manual_override,
+        plan_charge=closed.plan_charge,
+        stop_pending=closed.stop_pending,
+    )
+    assert beat.action == helper.GUARD_STOP
+    assert beat.manual_override is False
+    assert beat.stop_pending == closed.stop_pending
+    # Once the retry window expires with no charge change, the deadline
+    # falls away — but a plan-cover charge never becomes manual, so the
+    # next recompute arms a fresh stop instead of backing off.
+    expired = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=_midnight_next_day() + timedelta(seconds=601),
+        in_session=False,
+        plug_in_at=beat.plug_in_at,
+        manual_override=beat.manual_override,
+        plan_charge=beat.plan_charge,
+        stop_pending=beat.stop_pending,
+    )
+    assert expired.action == helper.GUARD_STOP
+    assert expired.manual_override is False
+    assert expired.stop_pending == _midnight_next_day() + timedelta(
+        seconds=601 + 600
+    )
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: compute_plan -> guard at real session boundaries
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_plan_driven_two_hour_charge_stops_at_end():
+    # Mirrors the reported bug: SOC sized so the plan builds ~2 h (00-02),
+    # the box reports charging through the window, and at the end the plan
+    # wants stop while the guard must stop the charge (not call it manual).
+    soc0 = 80.0 - 2 * RATE
+    ready = _day_night_prices(days=2)
+    t0 = _cp(price_hours=ready, now=BASE, soc_now=soc0)
+    assert t0.sessions
+    end = t0.sessions[-1].end
+    assert end - t0.sessions[0].start <= timedelta(hours=2, minutes=1)
+    assert end in helper.session_boundaries(t0)
+    # Box: plugged long before (grace far behind), not charging before
+    # the window.
+    plug_in_at = BASE - timedelta(hours=2)
+    last = _guard_step(
+        mode_state="connected_finished",
+        prev_mode_state="disconnected",
+        now=BASE,
+        in_session=True,
+        plug_in_at=plug_in_at,
+        manual_override=False,
+    )
+    assert last.plan_charge is False
+    # The window covers now: plan says charge, guard latches the episode.
+    plan = _cp(price_hours=ready, now=BASE, soc_now=soc0)
+    assert helper.wants_charging(plan) is True
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=BASE,
+        in_session=True,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert last.action == helper.GUARD_NONE
+    assert last.plan_charge is True
+    # An hour into the window: still driving.
+    mid = BASE + timedelta(hours=1)
+    plan = _cp(price_hours=ready, now=mid, soc_now=min(80.0, soc0 + RATE))
+    assert helper.wants_charging(plan) is True
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=mid,
+        in_session=True,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert last.action == helper.GUARD_NONE
+    # Window over, battery full, charge stuck on: plan says stop/complete,
+    # guard issues the stop (the bug was manual_override here).
+    done = _cp(price_hours=ready, now=end, soc_now=80.0)
+    assert done.sessions == []
+    assert done.next_action.action == "stop"
+    assert done.next_action.reason == "complete"
+    assert helper.wants_charging(done) is False
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=end,
+        in_session=False,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert last.action == helper.GUARD_STOP
+    assert last.manual_override is False
+
+
+def test_e2e_stuck_charge_after_max_soc_stopped_not_manual():
+    # SOC reaches the cap mid-session (car cloud lags, box still charging):
+    # the plan re-derives no sessions and wants stop/complete while the
+    # guard still sees a charge outside cover — the plan's stop must win.
+    soc0 = 80.0 - 2 * RATE
+    ready = _day_night_prices(days=2)
+    t0 = _cp(price_hours=ready, now=BASE, soc_now=soc0)
+    assert t0.sessions
+    plug_in_at = BASE - timedelta(hours=2)
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=BASE,
+        in_session=True,
+        plug_in_at=plug_in_at,
+        manual_override=False,
+    )
+    assert last.plan_charge is True
+    # Car reports full mid-session: plan drops the session and wants
+    # stop/complete, even though the box still shows a charge.
+    full = _cp(price_hours=ready, now=BASE + timedelta(minutes=30),
+               soc_now=80.0)
+    assert full.sessions == []
+    assert full.next_action.action == "stop"
+    assert full.next_action.reason == "complete"
+    assert helper.wants_charging(full) is False
+    assert helper.max_soc_reached(full) is True
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=BASE + timedelta(minutes=30),
+        in_session=False,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert last.action == helper.GUARD_STOP
+    assert last.manual_override is False
+
+
+def test_e2e_gap_between_sessions_stops_plan_charge():
+    # Two non-contiguous sessions (00-01, 03-04): a charge bleeding into
+    # the gap must be stopped — never mistaken for manual — and the plan
+    # resumes the second window afterwards.
+    gap_hours = [(0, 0.5), (1, 2.0), (2, 2.0), (3, 0.5), (4, 2.0), (5, 2.0)]
+    ready = _pts(gap_hours)
+    t0 = _cp(price_hours=ready, now=BASE, soc_now=50.0)
+    starts = [s.start for s in t0.sessions]
+    ends = [s.end for s in t0.sessions]
+    assert (starts, ends) == (
+        [BASE, BASE + timedelta(hours=3)],
+        [BASE + timedelta(hours=1), BASE + timedelta(hours=4)],
+    )
+    plug_in_at = BASE - timedelta(hours=2)
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=BASE + timedelta(minutes=30),
+        in_session=True,
+        plug_in_at=plug_in_at,
+        manual_override=False,
+    )
+    assert last.plan_charge is True
+    # The gap opens at 01:00 with the charge stuck on: the plan previews
+    # the next window (resume, not stop) — but the bleeding charge is the
+    # plan's own episode, so the guard stops it instead of calling it
+    # manual. The next window then resumes normally afterwards.
+    gap = BASE + timedelta(hours=1)
+    plan = _cp(price_hours=ready, now=gap, soc_now=50.0)
+    assert plan.next_action.action == "resume"
+    assert any(
+        s.start <= gap + timedelta(hours=2) < s.end for s in plan.sessions
+    )
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_charging",
+        now=gap,
+        in_session=False,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert last.action == helper.GUARD_STOP
+    assert last.manual_override is False
+    # Charge ends (box obeys the stop) mid-gap: memory clears, the plan
+    # still previews the second window like nothing stuck.
+    cleared = _guard_step(
+        mode_state="connected_finished",
+        prev_mode_state="connected_charging",
+        now=gap + timedelta(minutes=2),
+        in_session=False,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert cleared.action == helper.GUARD_NONE
+    assert cleared.plan_charge is False
+    later = _cp(price_hours=ready, now=gap + timedelta(minutes=2),
+                soc_now=50.0)
+    assert later.next_action.action == "resume"
+
+
+def test_e2e_manual_start_while_gap_keeps_manual():
+    # After a plan charge ends cleanly mid-gap, a late user restart (well
+    # past the grace window) keeps manual intent — the integration must
+    # back off here, per the documented override contract.
+    gap_hours = [(0, 0.5), (1, 2.0), (2, 2.0), (3, 0.5), (4, 2.0), (5, 2.0)]
+    ready = _pts(gap_hours)
+    plug_in_at = BASE - timedelta(hours=5)
+    last = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=BASE + timedelta(minutes=30),
+        in_session=True,
+        plug_in_at=plug_in_at,
+        manual_override=False,
+    )
+    assert last.plan_charge is True
+    done = _guard_step(
+        mode_state="connected_finished",
+        prev_mode_state="connected_charging",
+        now=BASE + timedelta(hours=1, minutes=2),
+        in_session=False,
+        plug_in_at=plug_in_at,
+        manual_override=last.manual_override,
+        plan_charge=last.plan_charge,
+    )
+    assert done.plan_charge is False
+    late = _guard_step(
+        mode_state="connected_charging",
+        prev_mode_state="connected_finished",
+        now=BASE + timedelta(hours=2),
+        in_session=False,
+        plug_in_at=done.plug_in_at,
+        manual_override=done.manual_override,
+        plan_charge=done.plan_charge,
+    )
+    assert late.action == helper.GUARD_NONE
+    assert late.manual_override is True
+    assert late.plan_charge is False
 
 
 # ---------------------------------------------------------------------------

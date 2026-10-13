@@ -88,5 +88,18 @@ DEFAULT_STATS_SAMPLE_SECONDS = 60
 # --- plug-in guard (Live) ----------------------------------------------------
 # Grace (seconds) after a plug-in edge (disconnected -> plugged) during which
 # an appearing charge is treated as the car's own auto-start rather than a
-# manual user start.
-DEFAULT_PLUG_IN_GRACE_SECONDS = 120.0
+# manual user start. Wide enough to absorb a slow handshake and box polling
+# latency.
+DEFAULT_PLUG_IN_GRACE_SECONDS = 300.0
+# Retry window (seconds) after a stop attempt: while the box still shows a
+# charge and the deadline is alive, the guard keeps re-issuing the stop.
+# Covers a rejected command and a cloud-lagged charge switch (a car
+# integration may poll the maker's cloud minutes apart — e.g. Tesla Fleet
+# every ~10 minutes — so the switch can still read "off" while the car is
+# actually charging).
+DEFAULT_STOP_RETRY_SECONDS = 600.0
+# How often the box is re-checked while a stop is still needed (seconds):
+# the 60 s retry beat catches a late auto-start and re-issues a stop that
+# did not stick, instead of waiting for the next state-change event or the
+# 15-minute periodic tick.
+DEFAULT_STOP_RETRY_TICK_SECONDS = 60.0

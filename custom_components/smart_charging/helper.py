@@ -99,10 +99,27 @@ GUARD_STOP = "stop"
 
 # Grace (seconds) after a plug-in edge during which an appearing charge is
 # treated as the car's own auto-start rather than a manual user start.
+# Wide enough to absorb a slow handshake and box polling latency.
 # Mirrors ``DEFAULT_PLUG_IN_GRACE_SECONDS`` in ``const.py``; duplicated here
 # so this module stays free of Home Assistant imports (unit-testable,
 # dry-run-friendly).
-PLUG_IN_GRACE_SECONDS = 120.0
+PLUG_IN_GRACE_SECONDS = 300.0
+
+# Seconds after a stop attempt during which a stop that still looks stuck
+# (the box still reports ``connected_charging``) may still be retried — the
+# car's own charge switch may simply not have synced yet (a car integration
+# polls the maker's cloud minutes apart), or the stop command was rejected.
+# Mirrors ``DEFAULT_STOP_RETRY_SECONDS`` in ``const.py``; duplicated here
+# so this module stays free of Home Assistant imports (unit-testable,
+# dry-run-friendly).
+STOP_RETRY_SECONDS = 600.0
+
+# How often the coordinator re-checks the box while a stop is still
+# needed (seconds). Keeps the gliding 60 s retry beat of the plug-in guard:
+# a late auto-start is caught within ~60 s and a stop that did not stick
+# is re-issued, instead of waiting for the next state-change event or the
+# 15-minute periodic tick.
+STOP_RETRY_TICK_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -813,12 +830,21 @@ def compute_plan(
 #
 # - A plug-in edge (not plugged -> plugged) starts a grace window
 #   (``grace_seconds``). Charging that *appears* inside the window, outside
-#   any planned session, is treated as the car's auto-start and stopped once.
+#   any planned session, is treated as the car's auto-start and stopped
+#   until it sticks: the first stop attempt is sent unconditionally (never
+#   gated on the car's own charge switch — cloud lag may still have it
+#   reading "off" while the car is actually charging), and ``stop_pending``
+#   carries a retry deadline across evaluations while the box still shows
+#   a charge. Retries end once the charge is gone or the retry window
+#   (``stop_retry_seconds``) expires.
 # - Charging that appears *after* the window, outside any planned session,
 #   is treated as a manual user start: ``manual_override`` is set and the
 #   integration backs off entirely (no ``stop``) until charging stops or the
 #   cable is unplugged (whichever comes first). Clearing ``manual_override``
-#   hands control back to the plan.
+#   hands control back to the plan. A charge that ran *inside* a planned
+#   session is never mistaken for manual: ``plan_charge`` remembers that the
+#   episode was covered by the plan, so the session's own stop still goes
+#   out when the window closes instead of being classified as a manual start.
 # - Charging inside a planned session is never touched.
 # - On the very first observation (the coordinator has no previous state,
 #   e.g. right after an HA restart) nothing is ever issued — an ongoing,
@@ -836,6 +862,18 @@ class ConnectionGuard:
     prev_plugged: Optional[bool] = None  # last known box-derived plugged state
     plug_in_at: Optional[datetime] = None  # start of the current grace window
     manual_override: bool = False  # user runs the show until stop/unplug
+    # Retry deadline for a stop that has not stuck yet: set the first time
+    # the guard wants a stop, shelters the guard from a concurrent switch
+    # evaluation, and expires on its own (``None`` once a recompute sees
+    # the charge gone, or past the deadline).
+    stop_pending: Optional[datetime] = None
+    # True while the current charging episode has been covered by a planned
+    # session without manual intent: an ongoing charge first seen inside a
+    # session (or started by the plan itself) keeps being the plan's charge
+    # when the window closes, so the session's own stop — not a manual
+    # classification — still goes out. Cleared when charging ends, the
+    # cable is unplugged, or a fresh plug-in starts a new episode.
+    plan_charge: bool = False
 
 
 @dataclass
@@ -846,6 +884,16 @@ class ConnectionGuardStep:
     plugged: Optional[bool]  # effective box-derived plugged state after this step
     plug_in_at: Optional[datetime] = None
     manual_override: bool = False
+    # Retry deadline for a stop that has not stuck yet: set the first time
+    # the guard wants a stop, shelters the guard from a concurrent switch
+    # evaluation, and expires on its own (``None`` once a recompute sees
+    # the charge gone, or past the deadline).
+    stop_pending: Optional[datetime] = None
+    # Carried plan-cover memory for the current charging episode (see
+    # ``ConnectionGuard.plan_charge``): True while the ongoing charge first
+    # ran inside a planned session without manual intent, so the coordinator
+    # keeps it across evaluations until the charge ends or the cable is out.
+    plan_charge: bool = False
 
 
 def connection_guard_step(
@@ -859,6 +907,9 @@ def connection_guard_step(
     grace_seconds: float = PLUG_IN_GRACE_SECONDS,
     plugged_now: Optional[bool] = None,
     prev_plugged: Optional[bool] = None,
+    stop_pending: Optional[datetime] = None,
+    stop_retry_seconds: float = STOP_RETRY_SECONDS,
+    plan_charge: bool = False,
 ) -> ConnectionGuardStep:
     """Decide whether to stop an out-of-window charge.
 
@@ -873,6 +924,20 @@ def connection_guard_step(
     ``plugged_now`` is the effective box-derived plugged state and
     ``prev_plugged`` its last known value; when a reading is missing the step
     derives them from the box states instead, so plug-in edges survive gaps.
+
+    ``stop_pending`` is the retry deadline the coordinator keeps while a
+    stop has not stuck yet (the box still shows a charge after a stop
+    attempt): while it is alive the stop keeps being re-issued, even past
+    the grace window — a rejected command or a cloud-lagged charge switch
+    must not silently turn an auto-start into an "untouchable" one.
+
+    ``plan_charge`` is the coordinator-carried memory of whether the current
+    charging episode has run inside a planned session without manual intent
+    (see ``ConnectionGuard.plan_charge``): a charge the plan itself is
+    driving (or that first appeared inside the window) is still the plan's
+    charge when the session ends, so it is stopped — never classified as a
+    manual user start the way a charge that *appeared* outside the window
+    and the grace gap is.
     """
     sensor_plugged = mode_state in PLUGGED_STATES if mode_state else None
     plugged = plugged_now if plugged_now is not None else sensor_plugged
@@ -888,40 +953,103 @@ def connection_guard_step(
         prev = prev_mode_state in PLUGGED_STATES
 
     if plugged is None:
-        # Nothing known right now — keep the baseline, never act.
-        return ConnectionGuardStep(GUARD_NONE, prev, None, False)
+        # Nothing known right now — keep the baseline, never act. The retry
+        # stays armed so a charge hiding behind the gap is still stopped as
+        # soon as the box reports again.
+        return ConnectionGuardStep(
+            GUARD_NONE, prev, None, False, stop_pending, plan_charge
+        )
 
     if prev is None:
         # First effective observation: baseline, never act.
-        return ConnectionGuardStep(GUARD_NONE, plugged, None, False)
+        return ConnectionGuardStep(
+            GUARD_NONE, plugged, None, False, None, False
+        )
 
     if not plugged:
         # Cable out — control returns to the plan.
-        return ConnectionGuardStep(GUARD_NONE, False, None, False)
+        return ConnectionGuardStep(GUARD_NONE, False, None, False, None, False)
 
     if prev is False:
         # Plug-in edge: restart the grace window, hand control to the plan.
+        # A pending stop from a previous episode never survives a fresh
+        # plug-in: the new edge arms its own deadline on the first stop.
         plug_in_at = now
         manual_override = False
+        stop_pending = None
+        plan_charge = False
+
+    effective_grace = grace_seconds if grace_seconds > 0 else 0.0
+    within_grace = plug_in_at is not None and (
+        now - plug_in_at
+    ).total_seconds() <= effective_grace
+    # A pending stop keeps the guard armed: while the retry deadline is
+    # alive it extends the grace gap, so a rejected command or a
+    # cloud-lagged charge switch never turns an auto-start into an
+    # "untouchable" charge. Nothing re-arms it once it is gone.
+    if stop_pending is not None and now > stop_pending:
+        stop_pending = None
+    keep_pending = stop_pending is not None
 
     if not charging:
         if manual_override:
             # The manual charge was stopped — the plan takes over again.
             manual_override = False
-        return ConnectionGuardStep(GUARD_NONE, True, plug_in_at, manual_override)
+        # A charge that has ended is over no matter who drove it: plan-cover
+        # memory dies with it, so a later user start in the same episode is
+        # still judged on its own (a fresh manual start keeps manual intent).
+        return ConnectionGuardStep(
+            GUARD_NONE, True, plug_in_at, manual_override, stop_pending, False
+        )
+
+    if in_session and not manual_override:
+        # A charge running inside a planned session without manual intent is
+        # the plan's own episode from now on — remember it, so the session's
+        # own stop still goes out when the window closes instead of being
+        # misread as a manual start. A manual charge that happens to span
+        # the whole session keeps its manual flag (never overwritten here)
+        # and stays the user's until it stops.
+        plan_charge = True
+        return ConnectionGuardStep(
+            GUARD_NONE, True, plug_in_at, manual_override, stop_pending, True
+        )
 
     if in_session or manual_override:
         # Inside a planned session, or the user runs the show: hands off.
-        return ConnectionGuardStep(GUARD_NONE, True, plug_in_at, manual_override)
+        return ConnectionGuardStep(
+            GUARD_NONE, True, plug_in_at, manual_override, stop_pending,
+            plan_charge,
+        )
 
-    if plug_in_at is not None and (now - plug_in_at).total_seconds() <= (
-        grace_seconds if grace_seconds > 0 else 0.0
-    ):
-        # Auto-start within the grace window after plug-in: stop it once.
-        return ConnectionGuardStep(GUARD_STOP, True, plug_in_at, False)
+    if within_grace or keep_pending:
+        # Auto-start after plug-in: stop it. The first time the guard wants
+        # a stop in this episode the retry deadline is armed; it is then
+        # carried forward unchanged (never renewed) so retries genuinely
+        # end once the window expires (``now > stop_pending`` above).
+        if stop_pending is None:
+            retry_window = stop_retry_seconds if stop_retry_seconds > 0 else 0.0
+            stop_pending = now + timedelta(seconds=retry_window)
+        return ConnectionGuardStep(
+            GUARD_STOP, True, plug_in_at, False, stop_pending, plan_charge
+        )
+
+    if plan_charge:
+        # The session just closed on a charge the plan itself drove (or that
+        # first appeared inside the window): stop it like the plan wants —
+        # never classify it as a manual start. The stop arms the same retry
+        # deadline as an auto-start stop, so a stubborn session charge keeps
+        # being re-issued on the coordinator's retry beat.
+        if stop_pending is None:
+            retry_window = stop_retry_seconds if stop_retry_seconds > 0 else 0.0
+            stop_pending = now + timedelta(seconds=retry_window)
+        return ConnectionGuardStep(
+            GUARD_STOP, True, plug_in_at, False, stop_pending, plan_charge
+        )
 
     # Charging appeared long after plug-in: the user started it manually.
-    return ConnectionGuardStep(GUARD_NONE, True, plug_in_at, True)
+    return ConnectionGuardStep(
+        GUARD_NONE, True, plug_in_at, True, None, plan_charge
+    )
 
 
 def connection_guard_reset_on_mode() -> ConnectionGuard:
