@@ -14,16 +14,23 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, NAME, VERSION
 from .coordinator import SmartChargingCoordinator
 
 
 def _event_summary(sess, currency: str) -> str:
-    """Human-readable calendar summary for a planned session."""
+    """Human-readable calendar summary for a planned session.
+
+    Session times are UTC; convert to the HA instance's configured timezone
+    so the summary text agrees with the calendar event's start/end display.
+    """
     label = "100 %-laddning" if sess.is_boost else "EV-laddning"
-    start_local = sess.start.strftime("%H:%M")
-    end_local = sess.end.strftime("%H:%M")
+    start_dt = dt_util.as_local(sess.start)
+    end_dt = dt_util.as_local(sess.end)
+    start_local = start_dt.strftime("%H:%M")
+    end_local = end_dt.strftime("%H:%M")
     return (
         f"{label} {start_local}-{end_local} "
         f"({sess.power_kw:.0f} kW, {sess.avg_price_kwh:.2f} {currency}/kWh)"

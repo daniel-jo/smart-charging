@@ -361,6 +361,7 @@ def compute_plan(
     usage_timezone: Optional[tzinfo] = None,
     now: datetime,
     currency: str = "SEK",
+    summary_timezone: Optional[tzinfo] = None,
 ) -> Plan:
     """Produce a charging plan from price forecasts and car battery state.
 
@@ -772,7 +773,7 @@ def compute_plan(
             plan.summary = "Ingen plan"
             plan.next_action = NextAction(action="stop", at=now_hour, reason="no_schedule")
     else:
-        plan.summary = _build_summary(sessions, currency)
+        plan.summary = _build_summary(sessions, currency, local_tz=summary_timezone)
         first = sessions[0]
         last = sessions[-1]
         # Minute-precise: a session may end at an arbitrary minute
@@ -1409,17 +1410,35 @@ def stats_from_dict(data: Optional[dict]) -> ChargingStats:
 # ---------------------------------------------------------------------------
 
 
-def _build_summary(sessions: list[ChargingSession], currency: str) -> str:
-    """Short human-readable state text."""
+def _build_summary(
+    sessions: list[ChargingSession],
+    currency: str,
+    local_tz: Optional[tzinfo] = None,
+) -> str:
+    """Short human-readable state text.
+
+    Parameters
+    ----------
+    sessions
+        Planned charging sessions (timestamps in UTC).
+    currency
+        Currency symbol for display.
+    local_tz
+        Timezone to convert session times into for display.  When ``None``
+        (or omitted) the raw UTC timestamps are used, keeping existing
+        callers unchanged.
+    """
     if not sessions:
         return "Ingen plan"
 
     parts: list[str] = []
     for s in sessions[:2]:
-        start_local = s.start.strftime("%H:%M")
-        end_local = s.end.strftime("%H:%M")
+        start_dt = s.start if local_tz is None else s.start.astimezone(local_tz)
+        end_dt = s.end if local_tz is None else s.end.astimezone(local_tz)
+        start_local = start_dt.strftime("%H:%M")
+        end_local = end_dt.strftime("%H:%M")
         if s.is_boost:
-            day = s.start.strftime("%a %d/%m")
+            day = start_dt.strftime("%a %d/%m")
             parts.append(
                 f"100 %-laddning {day} {start_local}-{end_local} "
                 f"({s.power_kw:.0f} kW, {s.avg_price_kwh:.2f} {currency}/kWh)"

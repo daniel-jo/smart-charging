@@ -471,6 +471,37 @@ def test_summary_boost_marker():
     assert "100 %-laddning" in plan.summary
 
 
+def test_summary_shows_local_timezone():
+    """Session UTC times are rendered in the summary in the configured timezone.
+
+    The plan uses UTC internally; this test verifies that ``summary_timezone``
+    is applied so the human-readable summary matches the local clock.
+    """
+    tz_plus2 = timezone(timedelta(hours=2))
+    # Single cheap hour at 11:00 UTC (13:00 local +02) surrounded by expensive.
+    prices = _pts([
+        (10, 2.0),
+        (11, 0.5),
+        (12, 2.0),
+        (13, 2.0),
+    ])
+    plan = _cp(
+        price_hours=prices,
+        now=_now(10),  # 10:00 UTC — just before the cheap hour
+        summary_timezone=tz_plus2,
+    )
+    assert plan.sessions, "Expected a session to be planned"
+    sess = plan.sessions[0]
+    assert sess.start == BASE + timedelta(hours=11), "Session should start at 11:00 UTC"
+    # Summary must show local time: 11:00 UTC → 13:00 local (+02)
+    assert "13:00" in plan.summary, (
+        f"Expected local time 13:00 in summary, got: {plan.summary}"
+    )
+    assert "11:00" not in plan.summary, (
+        f"Did not expect UTC time 11:00 in summary, got: {plan.summary}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Charging statistics (accumulators, plan-hour accrual)
 # ---------------------------------------------------------------------------

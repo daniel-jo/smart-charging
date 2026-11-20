@@ -253,6 +253,7 @@ def main() -> int:
         usage_timezone=usage_tz,
         now=now,
         currency=args.currency,
+        summary_timezone=usage_tz,
     )
 
     print(f"Mode:            {args.mode}")

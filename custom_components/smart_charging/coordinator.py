@@ -456,6 +456,7 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             usage_timezone=usage_tz,
             now=self.now,
             currency=currency,
+            summary_timezone=usage_tz,
         )
 
         # The car reports ~100 %: the week's boost has (or just) finished.
