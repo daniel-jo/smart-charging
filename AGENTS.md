@@ -13,15 +13,22 @@ tags pushed to this repo (`v<version>`).
   paths (e.g. `~/projects/daniel-jo/de-server/`) are off-limits unless the user
   explicitly puts you in context and asks you to work there.
 
-## Plan mode
+## Agent workflow
 
-- In **plan mode** the agent is strictly read-only: explore, analyze and
-  present a plan only. Do **not** edit or create files and do **not** run any
+The repo is worked on with Copilot Chat (BYOK via OpenCode) and four custom
+agents: **Ask**, **Build**, **Plan** and **Review**.
+
+- The **Plan** agent is strictly read-only: explore, analyze and present a
+  plan only. Do **not** edit or create files and do **not** run any
   state-changing commands (including `git`).
-- Stop after presenting the plan and wait for the user to switch to **act
-  mode** before making changes.
+- Stop after presenting the plan and wait for the user's approval before the
+  **Build** agent makes changes.
 - Read-only inspection and validation (reads, searches, `pytest`,
-  `node --check`) are fine in plan mode; anything that writes is not.
+  `python3 tests/test_helper.py`) are fine for the Plan agent; anything that
+  writes is not.
+- The **Build** agent implements approved plans and runs the validation
+  commands above; the **Review** agent then re-checks the diff read-only.
+- The **Ask** agent answers questions without touching files.
 
 ## Layout
 
