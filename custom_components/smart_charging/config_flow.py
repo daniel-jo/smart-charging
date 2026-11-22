@@ -32,6 +32,7 @@ from .const import (
     CONF_CURRENCY,
     CONF_DAILY_CONSUMPTION_PCT,
     CONF_MAX_SOC,
+    CONF_MAX_DAYS_BETWEEN_FULL,
     CONF_MIN_DAYS_BETWEEN_FULL,
     CONF_MIN_SOC,
     CONF_MODE,
@@ -51,6 +52,7 @@ from .const import (
     DEFAULT_DAILY_CONSUMPTION_PCT,
     DEFAULT_MAX_SOC,
     DEFAULT_ASSUMED_SOC,
+    DEFAULT_MAX_DAYS_BETWEEN_FULL,
     DEFAULT_MIN_DAYS_BETWEEN_FULL,
     DEFAULT_MIN_SOC,
     DEFAULT_SOC_STALE_HOURS,
@@ -203,6 +205,15 @@ def _params_schema(current: dict[str, Any]) -> vol.Schema:
                 {"number": {"mode": "box", "min": 1, "max": 30, "step": 1}}
             ),
             vol.Required(
+                CONF_MAX_DAYS_BETWEEN_FULL,
+                default=_as_float(
+                    current.get(CONF_MAX_DAYS_BETWEEN_FULL),
+                    DEFAULT_MAX_DAYS_BETWEEN_FULL,
+                ),
+            ): selector.selector(
+                {"number": {"mode": "box", "min": 0, "max": 60, "step": 1}}
+            ),
+            vol.Required(
                 CONF_USAGE_ENABLED,
                 default=_as_bool(
                     current.get(CONF_USAGE_ENABLED), DEFAULT_USAGE_ENABLED
@@ -268,11 +279,23 @@ def _validate_params(user_input: dict[str, Any]) -> dict[str, str]:
     """Validate the merged params form; returns a field -> error-key map.
 
     The away-window fields are only required (and must differ) when
-    "continuous usage" is enabled; otherwise they are ignored.
+    "continuous usage" is enabled; otherwise they are ignored. The
+    min/max-days-between-full cross-check applies only when the max is
+    enabled (``> 0``); ``0`` disables the deadline and is always accepted.
     """
+    errors: dict[str, str] = {}
+    max_days = _as_float(
+        user_input.get(CONF_MAX_DAYS_BETWEEN_FULL), DEFAULT_MAX_DAYS_BETWEEN_FULL
+    )
+    min_days = _as_float(
+        user_input.get(CONF_MIN_DAYS_BETWEEN_FULL), DEFAULT_MIN_DAYS_BETWEEN_FULL
+    )
+    if max_days > 0 and max_days < min_days:
+        errors[CONF_MAX_DAYS_BETWEEN_FULL] = "full_max_too_low"
     if not _as_bool(user_input.get(CONF_USAGE_ENABLED), DEFAULT_USAGE_ENABLED):
-        return {}
-    return _validate_usage(user_input)
+        return errors
+    errors.update(_validate_usage(user_input))
+    return errors
 
 
 def _validate_usage(user_input: dict[str, Any]) -> dict[str, str]:
@@ -406,6 +429,9 @@ class SmartChargingOptionsFlow(_OptionsFlowBase):
                     ),
                     CONF_MIN_DAYS_BETWEEN_FULL: entry_data.get(
                         CONF_MIN_DAYS_BETWEEN_FULL, DEFAULT_MIN_DAYS_BETWEEN_FULL
+                    ),
+                    CONF_MAX_DAYS_BETWEEN_FULL: entry_data.get(
+                        CONF_MAX_DAYS_BETWEEN_FULL, DEFAULT_MAX_DAYS_BETWEEN_FULL
                     ),
                     # Currency is kept raw; an unset value falls back to the
                     # default when the params schema is built.

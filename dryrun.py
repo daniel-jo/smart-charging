@@ -148,6 +148,12 @@ def main() -> int:
         "--min-days-between-full", type=float, default=5.0, help="100 %% cooldown (d)"
     )
     parser.add_argument(
+        "--max-days-between-full",
+        type=float,
+        default=0.0,
+        help="100 %% deadline (d), full charge must start this often (0 = off)",
+    )
+    parser.add_argument(
         "--last-full-charge", type=str, default="", help="ISO time of last 100 %% charge"
     )
     parser.add_argument("--currency", type=str, default="SEK")
@@ -246,6 +252,7 @@ def main() -> int:
         weekly_full_charge=args.weekly_full,
         last_full_charge=last_full,
         min_days_between_full=args.min_days_between_full,
+        max_days_between_full=args.max_days_between_full,
         usage_enabled=args.usage,
         usage_days=args.usage_days,
         usage_away_start=args.usage_away_start,
@@ -266,7 +273,7 @@ def main() -> int:
     print(f"Charger max:     {args.charger_max_kw} kW on {args.capacity_kwh} kWh battery")
     print(
         f"Weekly 100 %:    {'on' if args.weekly_full else 'off'} "
-        f"(cooldown {args.min_days_between_full} d)"
+        f"(cooldown {args.min_days_between_full} d, max {args.max_days_between_full} d)"
     )
     if last_full:
         print(f"Last full:       {last_full.isoformat()}")
@@ -290,7 +297,10 @@ def main() -> int:
             f"stop >= {plan.threshold_stop:.3f} ({args.currency}/kWh)"
         )
     if plan.next_boost_after is not None:
-        print(f"Next boost:      not before {plan.next_boost_after.isoformat()}")
+        line = f"not before {plan.next_boost_after.isoformat()}"
+        if plan.boost_deadline is not None:
+            line += f" (deadline {plan.boost_deadline.isoformat()})"
+        print(f"Next boost:      {line}")
     print(f"Sessions:        {len(plan.sessions)}")
     for i, s in enumerate(plan.sessions, 1):
         tag = "  [100 %]" if s.is_boost else ""

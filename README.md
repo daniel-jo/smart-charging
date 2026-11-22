@@ -30,7 +30,12 @@ forecast itself and charges only up to the battery limits you set.
   night; if a mid-week day is cheaper, it "seizes the opportunity" instead.
   A cooldown (default **5 days**) is enforced since the last 100 % charge —
   better to charge to 100 % less often than too often. The cooldown restarts
-  automatically when the car reports ~100 %.
+  automatically when the car reports ~100 %. An optional **deadline**
+  (**off by default**, `0`) works the other way: setting e.g. **14** enforces
+  "at least one full charge per 14 days", so the cheapest window can never
+  slide forward indefinitely — the search is capped at the deadline and an
+  already-overdue anchor simply starts a fresh interval from now (no forced
+  immediate charge).
 - **Derived thresholds** — "cheap hours" are the bottom ~25 % of the forecast
   (capped at the mean). The prices actually paid are exposed as
   `threshold_start` / `threshold_stop` on the plan sensor.
@@ -81,6 +86,7 @@ sole source.
 | Price currency | Labels the prices; nothing is converted |
 | Charge to 100 % weekly | Enable the cheapest-window boost |
 | Min. days between 100 % charges | Cooldown, default 5 |
+| Max. days between 100 % charges | Deadline — at least one full charge per interval; **off by default (0)**, e.g. 14 = one full charge per 14 days |
 | Continuous usage (checkbox) | The car has regular away-times — see below |
 | Applies to | `weekdays` (Mon–Fri) or `all days` — only used when Continuous usage is on |
 | Usually away from / until | The window the car is normally gone — the **from** time is the new ready-by |
@@ -256,6 +262,7 @@ Home Assistant restarts, integration reloads and integration updates.
   "boost_scheduled": true,
   "last_full_charge": "...",
   "next_boost_after": "...",
+  "boost_deadline": "...",
   "usage_enabled": true,
   "usage_days": "weekdays",
   "usage_away_start": "07:00",

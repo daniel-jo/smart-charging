@@ -41,6 +41,7 @@ from .const import (
     CONF_DAILY_CONSUMPTION_PCT,
     CONF_LAST_FULL_CHARGE,
     CONF_MAX_SOC,
+    CONF_MAX_DAYS_BETWEEN_FULL,
     CONF_MIN_DAYS_BETWEEN_FULL,
     CONF_MIN_SOC,
     CONF_MODE,
@@ -58,6 +59,7 @@ from .const import (
     DEFAULT_CURRENCY,
     DEFAULT_DAILY_CONSUMPTION_PCT,
     DEFAULT_MAX_SOC,
+    DEFAULT_MAX_DAYS_BETWEEN_FULL,
     DEFAULT_MIN_DAYS_BETWEEN_FULL,
     DEFAULT_MIN_SOC,
     DEFAULT_PLUG_IN_GRACE_SECONDS,
@@ -133,6 +135,9 @@ def resolve_options(entry: ConfigEntry) -> dict:
         ),
         CONF_MIN_DAYS_BETWEEN_FULL: entry.data.get(
             CONF_MIN_DAYS_BETWEEN_FULL, DEFAULT_MIN_DAYS_BETWEEN_FULL
+        ),
+        CONF_MAX_DAYS_BETWEEN_FULL: entry.data.get(
+            CONF_MAX_DAYS_BETWEEN_FULL, DEFAULT_MAX_DAYS_BETWEEN_FULL
         ),
         CONF_CURRENCY: entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY),
     }
@@ -445,6 +450,9 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             last_full_charge=self._last_full_charge,
             min_days_between_full=float(
                 opts.get(CONF_MIN_DAYS_BETWEEN_FULL, DEFAULT_MIN_DAYS_BETWEEN_FULL)
+            ),
+            max_days_between_full=float(
+                opts.get(CONF_MAX_DAYS_BETWEEN_FULL, DEFAULT_MAX_DAYS_BETWEEN_FULL)
             ),
             usage_enabled=_to_bool(
                 opts.get(CONF_USAGE_ENABLED, DEFAULT_USAGE_ENABLED),

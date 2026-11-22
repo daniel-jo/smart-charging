@@ -24,7 +24,12 @@ thresholds:
   actually needed.
 - ``weekly_full_charge`` + ``min_days_between_full`` — schedule the weekly
   100 % boost: the cheapest contiguous window (on/after the cooldown bound)
-  that tops the battery up to 100 %.
+  that tops the battery up to 100 %. ``max_days_between_full`` adds an
+  optional hard deadline: a full charge must *start* at least once every N
+  days, so the boost window can never slide forward indefinitely — the
+  search is capped at ``last_full_charge + N days``, and an already-overdue
+  anchor starts a fresh interval from now instead of forcing an immediate
+  charge. ``0`` (the default) disables the deadline.
 
 Price thresholds are *derived*, never configured:
 
@@ -189,6 +194,9 @@ class Plan:
     last_full_charge: Optional[datetime] = None
     boost_scheduled: bool = False
     next_boost_after: Optional[datetime] = None
+    # Hard latest start for the weekly 100 % boost (last_full_charge +
+    # max_days_between_full); ``None`` when no deadline applies.
+    boost_deadline: Optional[datetime] = None
     # Per-day price stats for display (best-effort from `days` attribute).
     day_prices: list[DayPrice] = field(default_factory=list)
     # Continuous usage ("away-window") model — when enabled, replaces the
@@ -353,6 +361,7 @@ def compute_plan(
     weekly_full_charge: bool = False,
     last_full_charge: Optional[datetime] = None,
     min_days_between_full: float = 5.0,
+    max_days_between_full: float = 0.0,
     # --- continuous usage ("away-window") model -------------------------------
     usage_enabled: bool = False,
     usage_days: str = "weekdays",  # "weekdays" | "all_days"
@@ -404,6 +413,13 @@ def compute_plan(
         Timestamp of the last 100 % charge (cooldown anchor).
     min_days_between_full
         Minimum days between two 100 % charges.
+    max_days_between_full
+        Maximum days between two 100 % charges — the hard deadline by which
+        a full charge must *start* (``last_full_charge`` + N days). The
+        boost window search is capped at the deadline; an already-overdue
+        anchor starts a fresh interval from now instead of forcing an
+        immediate charge. ``0`` disables the deadline (the window may slide
+        forward indefinitely).
     usage_enabled
         When ``True``, the plan uses the "continuous usage"/away-window model:
         on the selected days (``usage_days``) the car is *away* between
@@ -558,7 +574,12 @@ def compute_plan(
     # Eligible on/after `bound` (cooldown since the last full charge). Picks
     # the cheapest *contiguous* stretch long enough to reach 100 %, so a
     # cheap mid-week day beats an expensive weekend, but never more often
-    # than `min_days_between_full`.
+    # than `min_days_between_full`. `max_days_between_full` adds a hard
+    # deadline: the boost must *start* by `last_full_charge + N days`, so
+    # the search is capped at the deadline instead of sliding forward
+    # indefinitely. An already-overdue anchor (the deadline is in the past)
+    # restarts the interval from now, so it does not force an immediate
+    # charge. `0` disables the deadline entirely.
     boost_range: Optional[range] = None
     if weekly_full_charge and min_days_between_full > 0 and rate > 0:
         bound = now_hour
@@ -567,7 +588,19 @@ def compute_plan(
                 bound, last_full_charge + timedelta(days=float(min_days_between_full))
             )
         plan.next_boost_after = bound
-        starts = [i for i in range(n) if future[i].start >= bound]
+        horizon_end: Optional[datetime] = None
+        if last_full_charge is not None and max_days_between_full > 0:
+            deadline = last_full_charge + timedelta(days=float(max_days_between_full))
+            if deadline < now_hour:  # overdue — fresh interval from now
+                deadline = now_hour + timedelta(days=float(max_days_between_full))
+            plan.boost_deadline = deadline
+            horizon_end = max(bound, deadline)
+        starts = [
+            i
+            for i in range(n)
+            if future[i].start >= bound
+            and (horizon_end is None or future[i].start <= horizon_end)
+        ]
         best: Optional[tuple[float, int, int]] = None
         for i in starts:
             est = max(floor, soc - drain_cum[i])

@@ -23,6 +23,7 @@
           "currency": "Prisvaluta",
           "weekly_full_charge": "Ladda till 100 % ungefär en gång i veckan (billigaste fönstret)",
           "min_days_between_full": "Minsta antal dagar mellan två 100 %-laddningar",
+          "max_days_between_full": "Högsta antal dagar mellan två 100 %-laddningar (0 = av)",
           "usage_enabled": "Kontinuerlig körning - bilen har regelbundna borta-tider",
           "usage_days": "Gäller",
           "usage_away_start": "Brukar vara borta från",
@@ -35,7 +36,8 @@
     },
     "error": {
       "usage_required": "Båda borta-tiderna måste anges",
-      "usage_same_time": "Borta-tiderna måste vara olika"
+      "usage_same_time": "Borta-tiderna måste vara olika",
+      "full_max_too_low": "Högsta antal dagar måste vara minst lika många som minsta"
     }
   },
   "options": {
@@ -62,6 +64,7 @@
           "currency": "Prisvaluta",
           "weekly_full_charge": "Ladda till 100 % ungefär en gång i veckan (billigaste fönstret)",
           "min_days_between_full": "Minsta antal dagar mellan två 100 %-laddningar",
+          "max_days_between_full": "Högsta antal dagar mellan två 100 %-laddningar (0 = av)",
           "usage_enabled": "Kontinuerlig körning - bilen har regelbundna borta-tider",
           "usage_days": "Gäller",
           "usage_away_start": "Brukar vara borta från",
@@ -74,7 +77,8 @@
     },
     "error": {
       "usage_required": "Båda borta-tiderna måste anges",
-      "usage_same_time": "Borta-tiderna måste vara olika"
+      "usage_same_time": "Borta-tiderna måste vara olika",
+      "full_max_too_low": "Högsta antal dagar måste vara minst lika många som minsta"
     }
   }
 }

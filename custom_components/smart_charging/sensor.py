@@ -150,6 +150,7 @@ class SmartChargingPlanSensor(CoordinatorEntity, SensorEntity):
             "boost_scheduled": plan.boost_scheduled,
             "last_full_charge": _iso(plan.last_full_charge),
             "next_boost_after": _iso(plan.next_boost_after),
+            "boost_deadline": _iso(plan.boost_deadline),
             "usage_enabled": plan.usage_enabled,
             "usage_days": plan.usage_days,
             "usage_away_start": plan.usage_away_start,

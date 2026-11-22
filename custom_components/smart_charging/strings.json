@@ -23,6 +23,7 @@
           "currency": "Price currency",
           "weekly_full_charge": "Charge to 100 % about once a week (cheapest window)",
           "min_days_between_full": "Minimum days between two 100 % charges",
+          "max_days_between_full": "Maximum days between two 100 % charges (0 = off)",
           "usage_enabled": "Continuous usage - the car has regular away-times",
           "usage_days": "Applies to",
           "usage_away_start": "Usually away from",
@@ -35,7 +36,8 @@
     },
     "error": {
       "usage_required": "Both away times must be set",
-      "usage_same_time": "The away times must be different"
+      "usage_same_time": "The away times must be different",
+      "full_max_too_low": "Maximum days must be at least the minimum"
     }
   },
   "options": {
@@ -62,6 +64,7 @@
           "currency": "Price currency",
           "weekly_full_charge": "Charge to 100 % about once a week (cheapest window)",
           "min_days_between_full": "Minimum days between two 100 % charges",
+          "max_days_between_full": "Maximum days between two 100 % charges (0 = off)",
           "usage_enabled": "Continuous usage - the car has regular away-times",
           "usage_days": "Applies to",
           "usage_away_start": "Usually away from",
@@ -74,7 +77,8 @@
     },
     "error": {
       "usage_required": "Both away times must be set",
-      "usage_same_time": "The away times must be different"
+      "usage_same_time": "The away times must be different",
+      "full_max_too_low": "Maximum days must be at least the minimum"
     }
   }
 }

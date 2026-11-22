@@ -77,6 +77,7 @@ def _cp(**kw) -> helper.Plan:
         weekly_full_charge=False,
         last_full_charge=None,
         min_days_between_full=5.0,
+        max_days_between_full=0.0,
         now=_now(0),
         currency="SEK",
     )
@@ -401,6 +402,84 @@ def test_boost_eligible_again_after_cooldown():
     assert plan.boost_scheduled is True
     # Bound = max(now, last_full + 5 d) = BASE (the cooldown already elapsed).
     assert plan.next_boost_after == BASE
+
+
+def test_boost_deadline_none_without_last_full():
+    """No last full charge -> no deadline (current floating behaviour)."""
+    plan = _cp(
+        price_hours=_day_night_prices(days=14, override=CHEAP_WINDOW),
+        soc_now=60.0,
+        daily_consumption_pct=15.0,
+        weekly_full_charge=True,
+    )
+    assert plan.boost_deadline is None
+    assert plan.boost_scheduled is True
+
+
+def test_boost_deadline_set_from_last_full():
+    plan = _cp(
+        price_hours=_day_night_prices(days=14, override=CHEAP_WINDOW),
+        soc_now=60.0,
+        daily_consumption_pct=15.0,
+        weekly_full_charge=True,
+        last_full_charge=BASE - timedelta(days=6),
+        max_days_between_full=14.0,
+    )
+    assert plan.boost_deadline == BASE - timedelta(days=6) + timedelta(days=14)
+
+
+def test_boost_does_not_slide_past_deadline():
+    """The boost must start by the deadline even when a cheaper window
+    exists after it (cheap 0.3 nights at day 6, deadline at day 1)."""
+    plan = _cp(
+        price_hours=_day_night_prices(days=14, override=CHEAP_WINDOW),
+        soc_now=60.0,
+        daily_consumption_pct=15.0,
+        weekly_full_charge=True,
+        last_full_charge=BASE - timedelta(days=13),
+        max_days_between_full=14.0,
+    )
+    assert plan.boost_scheduled is True
+    deadline = BASE - timedelta(days=13) + timedelta(days=14)
+    assert plan.boost_deadline == deadline
+    boosts = [s for s in plan.sessions if s.is_boost]
+    assert len(boosts) == 1
+    assert boosts[0].start <= deadline
+    assert boosts[0].start <= BASE + timedelta(days=1)
+
+
+def test_boost_overdue_restarts_from_now():
+    """An already-overdue anchor restarts the interval from now instead of
+    forcing an immediate charge."""
+    plan = _cp(
+        price_hours=_day_night_prices(days=14, override=CHEAP_WINDOW),
+        soc_now=60.0,
+        daily_consumption_pct=15.0,
+        weekly_full_charge=True,
+        last_full_charge=BASE - timedelta(days=20),
+        max_days_between_full=14.0,
+    )
+    assert plan.boost_scheduled is True
+    assert plan.boost_deadline == BASE + timedelta(days=14)
+    boosts = [s for s in plan.sessions if s.is_boost]
+    assert len(boosts) == 1
+    assert boosts[0].start == BASE + timedelta(days=6, hours=22)
+
+
+def test_boost_max_zero_disables_deadline():
+    """max_days_between_full = 0 disables the deadline entirely."""
+    plan = _cp(
+        price_hours=_day_night_prices(days=14, override=CHEAP_WINDOW),
+        soc_now=60.0,
+        daily_consumption_pct=15.0,
+        weekly_full_charge=True,
+        last_full_charge=BASE - timedelta(days=20),
+        max_days_between_full=0.0,
+    )
+    assert plan.boost_deadline is None
+    boosts = [s for s in plan.sessions if s.is_boost]
+    assert len(boosts) == 1
+    assert boosts[0].start == BASE + timedelta(days=6, hours=22)
 
 
 # ---------------------------------------------------------------------------
