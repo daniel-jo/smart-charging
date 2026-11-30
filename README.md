@@ -37,8 +37,22 @@ forecast itself and charges only up to the battery limits you set.
   already-overdue anchor simply starts a fresh interval from now (no forced
   immediate charge).
 - **Derived thresholds** — "cheap hours" are the bottom ~25 % of the forecast
-  (capped at the mean). The prices actually paid are exposed as
+  (capped at the mean). The top-up does not buy them in chronological order:
+  the **cheapest** of the cheap hours are selected first (by price, then
+  start) until the need is covered, bounded by the survival window (the hours
+  the battery survives without charging) and — with a known next departure —
+  by that departure. The prices actually paid are exposed as
   `threshold_start` / `threshold_stop` on the plan sensor.
+- **Automatic daily-consumption learning** — with "Learn daily consumption
+  automatically" on (the default), the integration learns your average daily
+  battery use from observed SOC drops (charging is excluded: rising readings
+  only move the anchor). The learned value is drained **uniformly over every
+  day — weekends included** — when the away-window model is enabled, so the
+  plan stays realistic on non-commute days. The configured daily consumption
+  acts as the seed and fallback until enough days (at least 3 of the last 14)
+  have been observed. What was learned is exposed on the plan sensor as
+  `learned_daily_consumption_pct`, `daily_consumption_source` ("learned" or
+  "configured") and `consumption_observed_days`.
 
 ## Repository layout
 

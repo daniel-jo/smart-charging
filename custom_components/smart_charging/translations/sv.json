@@ -28,7 +28,8 @@
           "usage_days": "Gäller",
           "usage_away_start": "Brukar vara borta från",
           "usage_away_end": "Brukar vara borta till",
-          "daily_consumption_pct": "Daglig förbrukning (%), t.ex. dagspendling",
+          "auto_daily_consumption": "Lär daglig förbrukning automatiskt",
+          "daily_consumption_pct": "Daglig förbrukning (%), startvärde tills den lärt sig",
           "soc_stale_hours": "Använd senast kända batterinivå i upp till (timmar) när bilen inte rapporterar SOC",
           "assumed_soc": "Antagen batterinivå (%) när SOC är helt okänd"
         }
@@ -69,7 +70,8 @@
           "usage_days": "Gäller",
           "usage_away_start": "Brukar vara borta från",
           "usage_away_end": "Brukar vara borta till",
-          "daily_consumption_pct": "Daglig förbrukning (%), t.ex. dagspendling",
+          "auto_daily_consumption": "Lär daglig förbrukning automatiskt",
+          "daily_consumption_pct": "Daglig förbrukning (%), startvärde tills den lärt sig",
           "soc_stale_hours": "Använd senast kända batterinivå i upp till (timmar) när bilen inte rapporterar SOC",
           "assumed_soc": "Antagen batterinivå (%) när SOC är helt okänd"
         }

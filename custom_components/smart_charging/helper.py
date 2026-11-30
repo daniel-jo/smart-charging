@@ -34,7 +34,13 @@ thresholds:
 Price thresholds are *derived*, never configured:
 
 - ``cheap_cut`` — bottom price quantile of the forecast (capped at the mean);
-  hours at or below it are candidates for topping up to ``max_soc``.
+  hours at or below it are candidates for topping up to ``max_soc``. The
+  top-up itself is not chronological: the *cheapest* of those hours are
+  picked first (by price, then start) until the chargeable fraction covers
+  the need, bounded by the survival window (the hours the battery survives
+  without charging) and — with a known next departure — by that departure.
+  Too few cheap candidates simply fill partially; the floor-forcing backstop
+  covers the rest.
 - The plan also buys the cheapest hour inside the window the battery can
   survive before hitting the floor.
 """
@@ -187,6 +193,13 @@ class Plan:
     min_soc: float = 0.0
     max_soc: float = 100.0
     daily_consumption_pct: float = 0.0
+    # Where the daily consumption came from:
+    # "configured" | "learned" | "none".
+    daily_consumption_source: str = "configured"
+    # Learned daily consumption (SOC %/day) from observed drops, if any.
+    learned_daily_consumption_pct: Optional[float] = None
+    # Number of calendar days with an observed consumption drop.
+    consumption_observed_days: int = 0
     # Derived price thresholds (informative only — never configured).
     threshold_start: Optional[float] = None
     threshold_stop: Optional[float] = None
@@ -368,6 +381,11 @@ def compute_plan(
     usage_away_start: str = "",  # "HH:MM" — car leaves (the new "ready by")
     usage_away_end: str = "",  # "HH:MM" — car returns
     usage_timezone: Optional[tzinfo] = None,
+    # --- daily consumption model ----------------------------------------------
+    daily_drain_uniform: bool = False,  # drain every hour, weekends included
+    daily_consumption_source: str = "configured",
+    learned_daily_consumption_pct: Optional[float] = None,
+    consumption_observed_days: int = 0,
     now: datetime,
     currency: str = "SEK",
     summary_timezone: Optional[tzinfo] = None,
@@ -437,6 +455,19 @@ def compute_plan(
         in ``usage_timezone``. ``usage_away_start`` is the new "ready by".
     usage_timezone
         Timezone the away-window is interpreted in (defaults to UTC).
+    daily_drain_uniform
+        When ``True`` (with the away-window enabled) the daily consumption is
+        drained uniformly over *every* hour — weekends included — instead of
+        only over the away hours. Availability (``charge_frac``) still
+        follows home/away and ``usage_away_start`` stays the "ready by".
+    daily_consumption_source
+        Where ``daily_consumption_pct`` came from: ``"configured"`` |
+        ``"learned"`` | ``"none"`` (display only).
+    learned_daily_consumption_pct
+        The learned daily consumption (SOC %/day), if any (display only).
+    consumption_observed_days
+        Number of calendar days with an observed consumption drop (display
+        only).
     now
         Current time (timezone-aware).
     currency
@@ -457,6 +488,9 @@ def compute_plan(
             min_soc=min_soc,
             max_soc=max_soc,
             daily_consumption_pct=daily_consumption_pct,
+            daily_consumption_source=daily_consumption_source,
+            learned_daily_consumption_pct=learned_daily_consumption_pct,
+            consumption_observed_days=consumption_observed_days,
             last_full_charge=last_full_charge,
             day_prices=list(day_prices) if day_prices else [],
             usage_enabled=usage_enabled,
@@ -548,17 +582,23 @@ def compute_plan(
         tz = usage_timezone if usage_timezone is not None else timezone.utc
         drain_per_min = max(0.0, daily_consumption_pct) / away_minutes  # SOC %/min
         charge_frac = [0.0] * n
-        drain = [0.0] * n
+        if daily_drain_uniform:
+            # Uniform daily drain: every hour consumes the daily average
+            # (weekends included). Availability still follows home/away and
+            # the away-window leave time stays the "ready by" deadline.
+            drain = [pct_cons_h] * n
+        else:
+            drain = [0.0] * n
         for idx, h in enumerate(future):
             local = h.start.astimezone(tz)
             if not _usage_day_applies(usage_days, local):
                 charge_frac[idx] = 1.0
-                drain[idx] = 0.0
                 continue
             minutes_of_day = local.hour * 60 + local.minute
             away_frac = _usage_away_fraction(minutes_of_day, away_start_min, away_end_min)
             charge_frac[idx] = 1.0 - away_frac
-            drain[idx] = drain_per_min * away_frac * 60.0
+            if not daily_drain_uniform:
+                drain[idx] = drain_per_min * away_frac * 60.0
     else:
         charge_frac = [h.duration_hours for h in future]
         drain = [pct_cons_h] * n
@@ -676,6 +716,41 @@ def compute_plan(
         else set()
     )
 
+    # --- Top-up hours: cheapest-first, deadline-bounded ----------------------
+    # The regular top-up to max_soc no longer buys every cheap hour in
+    # chronological order: the *cheapest* cheap hours are selected first
+    # (price, then start) until the accumulated chargeable fraction covers
+    # the need. Two bounds apply: the survival window (the hours the battery
+    # survives without charging — past it the floor, not the price, decides)
+    # and, with a known next departure, that departure. Too few cheap
+    # candidates simply fill partially; the floor-forcing backstop below
+    # covers the rest.
+    topup_starts: set[datetime] = set()
+    need = cap - soc
+    if need > 1e-9:
+        # Below-floor arrivals project from the floor itself (the greedy walk
+        # clamps there), so the survival bound then only ends where real
+        # drain would eat the floor.
+        level = max(soc, floor)
+        surv_end = 1
+        while surv_end <= n and level - drain_cum[surv_end] >= floor - 1e-9:
+            surv_end += 1
+        candidates = [
+            k
+            for k in range(min(surv_end, n))
+            if charge_frac[k] > 1e-9
+            and future[k].price_kwh <= cheap_cut
+            and future[k].start not in boost_starts
+            and (departure is None or future[k].start < departure)
+        ]
+        candidates.sort(key=lambda k: (future[k].price_kwh, future[k].start))
+        acc = 0.0
+        for k in candidates:
+            topup_starts.add(future[k].start)
+            acc += charge_frac[k]
+            if acc * rate >= need - 1e-9:
+                break
+
 
     # --- Chronological greedy ------------------------------------------------
     # Walk the forecast hour by hour. Charge when:
@@ -683,8 +758,9 @@ def compute_plan(
     #   2. it is a floor-recovery hour (mandatory, capped at max_soc) and the
     #      car is home — the battery arrived below the floor, so the cheapest
     #      hours before the next departure restore it;
-    #   3. the hour is cheap (<= auto cheap_cut), the car is home and the battery
-    #      is below the normal cap (top-up, capped at max_soc);
+    #   3. it is one of the selected top-up hours (the cheapest cheap hours
+    #      before the survival/departure deadline), the car is home and the
+    #      battery is below the normal cap (top-up, capped at max_soc);
     #   4. the floor is threatened before a chargeable hour is available — then
     #      buy the cheapest chargeable hour inside the survival window (floor
     #      forcing), even if that hour is not "cheap".
@@ -712,7 +788,7 @@ def compute_plan(
         if charge_frac[i] > 1e-9 and (
             is_boost_hour
             or is_floor_hour
-            or (hour.price_kwh <= cheap_cut and soc < session_cap)
+            or (hour.start in topup_starts and soc < session_cap)
         ):
             _charge_hour(hour, session_cap, charge_frac[i])
             i += 1
@@ -1436,6 +1512,156 @@ def stats_from_dict(data: Optional[dict]) -> ChargingStats:
         first_at=_ts(data.get("first_at")),
         last_at=_ts(data.get("last_at")),
     )
+
+
+# ---------------------------------------------------------------------------
+# Daily consumption learner (SOC drops -> %/day)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ConsumptionLearner:
+    """Learns the average daily battery use (SOC %/day) from SOC readings."""
+
+    last_soc: Optional[float] = None
+    last_at: Optional[datetime] = None
+    days: dict[str, float] = field(default_factory=dict)  # ISO date -> drop (SOC %)
+
+
+def _distribute_drop(
+    days: dict[str, float],
+    start: datetime,
+    end: datetime,
+    drop: float,
+    tz: tzinfo,
+) -> None:
+    """Split ``drop`` over the local calendar days spanned by ``[start, end)``.
+
+    Each local day gets a share proportional to the seconds of the interval
+    that fall on it, so an overnight drop is split at local midnight.
+    """
+    if drop <= 0 or end <= start:
+        return
+    total = (end - start).total_seconds()
+    if total <= 0:
+        return
+    cursor = start.astimezone(tz)
+    end_local = end.astimezone(tz)
+    while cursor < end_local:
+        next_midnight = (
+            cursor.replace(hour=0, minute=0, second=0, microsecond=0)
+            + timedelta(days=1)
+        )
+        seg_end = min(next_midnight, end_local)
+        seg = (seg_end - cursor).total_seconds()
+        if seg > 0:
+            key = cursor.date().isoformat()
+            days[key] = days.get(key, 0.0) + drop * seg / total
+        cursor = seg_end
+
+
+def _trim_consumption_days(
+    days: dict[str, float], tz: tzinfo, keep_days: int = 28
+) -> None:
+    """Keep only the most recent ``keep_days`` day keys (ISO dates sort)."""
+    if len(days) <= keep_days:
+        return
+    for key in sorted(days)[:-keep_days]:
+        del days[key]
+
+
+def observe_consumption(
+    learner: ConsumptionLearner,
+    soc: float,
+    at: datetime,
+    tz: tzinfo,
+    *,
+    min_drop: float = 0.25,
+    max_gap_hours: float = 48.0,
+) -> ConsumptionLearner:
+    """Feed one SOC reading into the learner and return it.
+
+    A positive drop (previous SOC above the new one) is spread over the local
+    calendar days it spans. Rising readings (charging, noise) only move the
+    anchor. A gap longer than ``max_gap_hours`` resets the anchor without
+    recording — the drop over an unknown stretch is not attributable.
+    """
+    if learner.last_soc is None or learner.last_at is None:
+        learner.last_soc = soc
+        learner.last_at = at
+        return learner
+    if at <= learner.last_at:
+        learner.last_soc = soc
+        learner.last_at = at
+        return learner
+    gap_h = (at - learner.last_at).total_seconds() / 3600.0
+    if gap_h > max_gap_hours:
+        learner.last_soc = soc
+        learner.last_at = at
+        return learner
+    drop = max(0.0, learner.last_soc - soc)
+    if drop >= min_drop:
+        _distribute_drop(learner.days, learner.last_at, at, drop, tz)
+    learner.last_soc = soc
+    learner.last_at = at
+    _trim_consumption_days(learner.days, tz)
+    return learner
+
+
+def learned_daily_consumption(
+    learner: ConsumptionLearner,
+    *,
+    window_days: int = 14,
+    min_days: int = 3,
+) -> Optional[float]:
+    """Mean daily drop (SOC %/day) over the last ``window_days`` days.
+
+    ``None`` until at least ``min_days`` distinct days have been observed.
+    """
+    keys = sorted(learner.days)[-window_days:]
+    if len(keys) < min_days:
+        return None
+    value = mean(learner.days[k] for k in keys)
+    return max(0.0, min(100.0, value))
+
+
+def consumption_learner_to_dict(learner: ConsumptionLearner) -> dict:
+    """Serialise a ``ConsumptionLearner`` for the HA storage helper."""
+    return {
+        "last_soc": learner.last_soc,
+        "last_at": learner.last_at.isoformat() if learner.last_at else None,
+        "days": dict(learner.days),
+    }
+
+
+def consumption_learner_from_dict(data: Optional[dict]) -> ConsumptionLearner:
+    """Rebuild a ``ConsumptionLearner`` from ``consumption_learner_to_dict``."""
+    learner = ConsumptionLearner()
+    if not isinstance(data, dict):
+        return learner
+    last_soc = data.get("last_soc")
+    if isinstance(last_soc, (int, float)) and 0 <= last_soc <= 100:
+        learner.last_soc = float(last_soc)
+    last_at = data.get("last_at")
+    if last_at:
+        try:
+            parsed = datetime.fromisoformat(str(last_at))
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            learner.last_at = parsed
+    days = data.get("days")
+    if isinstance(days, dict):
+        for key, value in days.items():
+            try:
+                drop = float(value)
+            except (TypeError, ValueError):
+                continue
+            if isfinite(drop) and drop >= 0:
+                learner.days[str(key)] = drop
+    return learner
 
 
 # ---------------------------------------------------------------------------

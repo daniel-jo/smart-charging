@@ -2013,6 +2013,152 @@ def test_e2e_manual_start_while_gap_keeps_manual():
 
 
 # ---------------------------------------------------------------------------
+# Cheapest-hour top-up (deadline-bounded selection)
+# ---------------------------------------------------------------------------
+
+
+def test_top_up_picks_cheapest_hours_not_first_cheap_hour():
+    """The top-up buys the *cheapest* cheap hours first, not the earliest.
+
+    Hour 0 is cheap (0.9) but hours 1-3 are cheaper (0.5); the need (~3 h of
+    charge) is fully covered by the 0.5 hours, so the 0.9 hour stays unbought.
+    """
+    prices = _pts([(0, 0.9), (1, 0.5), (2, 0.5), (3, 0.5)] + [(h, 2.0) for h in range(4, 24)])
+    plan = _cp(price_hours=prices, soc_now=50.0)
+    bought = [h["price_kwh"] for s in plan.sessions for h in s.hours]
+    assert bought
+    assert 0.9 not in bought, "the more expensive cheap hour must not be bought"
+    assert plan.threshold_start == 0.5
+
+
+def test_top_up_respects_survival_deadline():
+    """A cheap hour beyond the survival window is not grabbed for the top-up.
+
+    Heavy drain (80 %/day) collapses the survival window to a few hours; the
+    cheap hour deep in the forecast must not be selected — the floor is
+    protected by charging the cheap hours inside the window instead, and the
+    simulated trajectory never breaches the floor.
+    """
+    prices = _pts(
+        [(h, 0.5) for h in range(0, 7)]
+        + [(7, 2.0), (8, 2.0), (9, 2.0), (10, 0.1)]
+        + [(h, 2.0) for h in range(11, 24)]
+    )
+    plan = _cp(
+        price_hours=prices,
+        soc_now=25.0,
+        min_soc=5.0,
+        max_soc=80.0,
+        daily_consumption_pct=80.0,
+    )
+    assert plan.sessions
+    bought_starts = {h["start"] for s in plan.sessions for h in s.hours}
+    # Hour 10 (0.1) lies beyond the survival window (~hour 7): never selected.
+    assert BASE + timedelta(hours=10) not in bought_starts
+    assert plan.threshold_start == 0.5
+
+    # Simulate the trajectory: the floor is never breached.
+    soc = 25.0
+    min_soc_seen = soc
+    for h in prices:
+        if h.start in bought_starts:
+            soc = min(80.0, soc + RATE)
+        else:
+            soc -= 80.0 / 24.0
+        min_soc_seen = min(min_soc_seen, soc)
+    assert min_soc_seen >= 5.0 - EPSILON
+
+
+# ---------------------------------------------------------------------------
+# Daily consumption learner
+# ---------------------------------------------------------------------------
+
+
+def test_observe_consumption_records_drop_and_ignores_charge():
+    """SOC drops are recorded per local day; rises (charging) are ignored."""
+    learner = helper.ConsumptionLearner()
+    t0 = BASE  # Thursday 00:00 UTC
+    learner = helper.observe_consumption(learner, 100.0, t0, UTC)
+    learner = helper.observe_consumption(learner, 80.0, t0 + timedelta(hours=10), UTC)
+    assert learner.days == {"2026-09-17": 20.0}
+    # Rising reading (charging): anchor moves, nothing is recorded.
+    learner = helper.observe_consumption(learner, 90.0, t0 + timedelta(hours=20), UTC)
+    assert learner.days == {"2026-09-17": 20.0}
+    assert learner.last_soc == 90.0
+    # Only the drop counts: 20 %/day on the single observed day.
+    learned = helper.learned_daily_consumption(learner, min_days=1)
+    assert learned is not None
+    assert abs(learned - 20.0) < EPSILON
+
+
+def test_learned_daily_consumption_cold_start_none():
+    """Fewer than ``min_days`` observed days -> no learned value yet."""
+    learner = helper.ConsumptionLearner()
+    assert helper.learned_daily_consumption(learner) is None
+    learner.days = {"2026-09-17": 20.0, "2026-09-18": 10.0}
+    assert helper.learned_daily_consumption(learner) is None
+
+
+def test_learned_daily_consumption_rolling_average():
+    """The learned value is the mean daily drop over the observed days."""
+    learner = helper.ConsumptionLearner()
+    t0 = BASE
+    # Day 1: 100 -> 90 (drop 10).
+    learner = helper.observe_consumption(learner, 100.0, t0, UTC)
+    learner = helper.observe_consumption(learner, 90.0, t0 + timedelta(hours=2), UTC)
+    # Day 2: charge back to 100 (ignored), then 100 -> 80 (drop 20).
+    learner = helper.observe_consumption(learner, 100.0, t0 + timedelta(days=1), UTC)
+    learner = helper.observe_consumption(
+        learner, 80.0, t0 + timedelta(days=1, hours=4), UTC
+    )
+    # Day 3: 100 -> 70 (drop 30).
+    learner = helper.observe_consumption(learner, 100.0, t0 + timedelta(days=2), UTC)
+    learner = helper.observe_consumption(
+        learner, 70.0, t0 + timedelta(days=2, hours=5), UTC
+    )
+    assert len(learner.days) == 3
+    learned = helper.learned_daily_consumption(learner)
+    assert learned is not None
+    assert abs(learned - 20.0) < EPSILON
+
+
+# ---------------------------------------------------------------------------
+# Uniform daily drain (weekends included)
+# ---------------------------------------------------------------------------
+
+
+def test_compute_plan_uniform_drain_on_weekend():
+    """With ``daily_drain_uniform`` the battery also drains on weekends.
+
+    ``usage_days="weekdays"`` normally means no drain on Saturday/Sunday; the
+    uniform-drain mode drains every hour regardless, so the plan must charge
+    during the weekend — while without it nothing is needed at all.
+    """
+    # Flat cheap prices across the whole weekend (Sat 00:00 + 48 h).
+    prices = _pts([(48 + h, 0.5) for h in range(48)])
+    saturday_morning = BASE + timedelta(days=2, hours=8)  # Saturday 08:00
+    common = dict(
+        price_hours=prices,
+        soc_now=50.0,
+        min_soc=20.0,
+        max_soc=50.0,  # already at target: only drain can force charging
+        daily_consumption_pct=60.0,
+        usage_enabled=True,
+        usage_days="weekdays",
+        usage_away_start="07:00",
+        usage_away_end="17:00",
+        usage_timezone=UTC,
+        now=saturday_morning,
+    )
+    uniform = _cp(**common, daily_drain_uniform=True)
+    assert uniform.sessions, "uniform drain must force weekend charging"
+    assert uniform.sessions[0].start.weekday() >= 5
+
+    plain = _cp(**common, daily_drain_uniform=False)
+    assert plain.sessions == [], "no weekend drain -> nothing to charge"
+
+
+# ---------------------------------------------------------------------------
 # Run standalone
 # ---------------------------------------------------------------------------
 

@@ -32,6 +32,7 @@ from homeassistant.util import dt as dt_util
 from . import helper
 from .const import (
     CONF_ASSUMED_SOC,
+    CONF_AUTO_DAILY_CONSUMPTION,
     CONF_BATTERY_CAPACITY_KWH,
     CONF_CAR_CHARGE_SWITCH,
     CONF_CHARGER_ENERGY_SENSOR,
@@ -58,6 +59,7 @@ from .const import (
     DEFAULT_CHARGER_MAX_KW,
     DEFAULT_CURRENCY,
     DEFAULT_DAILY_CONSUMPTION_PCT,
+    DEFAULT_AUTO_DAILY_CONSUMPTION,
     DEFAULT_MAX_SOC,
     DEFAULT_MAX_DAYS_BETWEEN_FULL,
     DEFAULT_MIN_DAYS_BETWEEN_FULL,
@@ -128,6 +130,9 @@ def resolve_options(entry: ConfigEntry) -> dict:
         ),
         CONF_DAILY_CONSUMPTION_PCT: entry.data.get(
             CONF_DAILY_CONSUMPTION_PCT, DEFAULT_DAILY_CONSUMPTION_PCT
+        ),
+        CONF_AUTO_DAILY_CONSUMPTION: entry.data.get(
+            CONF_AUTO_DAILY_CONSUMPTION, DEFAULT_AUTO_DAILY_CONSUMPTION
         ),
         CONF_CHARGER_MAX_KW: entry.data.get(CONF_CHARGER_MAX_KW, DEFAULT_CHARGER_MAX_KW),
         CONF_WEEKLY_FULL_CHARGE: entry.data.get(
@@ -207,6 +212,8 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
         # car (and its SOC sensor) is away, until soc_stale_hours expires.
         self._last_soc: Optional[float] = None
         self._last_soc_at: Optional[datetime] = None
+        # Learns the daily consumption (SOC %/day) from observed SOC drops.
+        self._consume_learner = helper.ConsumptionLearner()
         # --- Charging statistics (simulated in Plan mode, measured in Live) ---
         # Persisted via the HA storage helper so the totals survive restarts.
         self._stats_store: Optional[Store] = Store(
@@ -410,6 +417,9 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             usage_tz = dt_util.UTC
         soc_fresh = self._soc(opts.get(CONF_SOC_ENTITY, ""))
         if soc_fresh is not None:
+            self._consume_learner = helper.observe_consumption(
+                self._consume_learner, soc_fresh, self.now, usage_tz
+            )
             self._last_soc = soc_fresh
             self._last_soc_at = self.now
             self._save_stats()
@@ -427,6 +437,8 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
                 soc_now, soc_source = self._assumed_soc(opts)
         currency = str(opts.get(CONF_CURRENCY, DEFAULT_CURRENCY))
 
+        effective_daily, daily_source = self._effective_daily_consumption(opts)
+
         plan = helper.compute_plan(
             price_hours=price_hours,
             day_prices=day_prices,
@@ -436,9 +448,7 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             soc_source=soc_source,
             min_soc=float(opts.get(CONF_MIN_SOC, DEFAULT_MIN_SOC)),
             max_soc=float(opts.get(CONF_MAX_SOC, DEFAULT_MAX_SOC)),
-            daily_consumption_pct=float(
-                opts.get(CONF_DAILY_CONSUMPTION_PCT, DEFAULT_DAILY_CONSUMPTION_PCT)
-            ),
+            daily_consumption_pct=effective_daily,
             charger_max_kw=float(opts.get(CONF_CHARGER_MAX_KW, DEFAULT_CHARGER_MAX_KW)),
             battery_capacity_kwh=float(
                 opts.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH)
@@ -462,6 +472,15 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             usage_away_start=str(opts.get(CONF_USAGE_AWAY_START, "")),
             usage_away_end=str(opts.get(CONF_USAGE_AWAY_END, "")),
             usage_timezone=usage_tz,
+            daily_drain_uniform=_to_bool(
+                opts.get(CONF_AUTO_DAILY_CONSUMPTION, DEFAULT_AUTO_DAILY_CONSUMPTION),
+                DEFAULT_AUTO_DAILY_CONSUMPTION,
+            ),
+            daily_consumption_source=daily_source,
+            learned_daily_consumption_pct=helper.learned_daily_consumption(
+                self._consume_learner
+            ),
+            consumption_observed_days=len(self._consume_learner.days),
             now=self.now,
             currency=currency,
             summary_timezone=usage_tz,
@@ -583,6 +602,9 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
         if isinstance(last_soc, (int, float)) and 0 <= last_soc <= 100:
             self._last_soc = float(last_soc)
             self._last_soc_at = self._parse_ts(data.get("last_soc_at"))
+        self._consume_learner = helper.consumption_learner_from_dict(
+            data.get("consumption_learner")
+        )
 
     def _stats_snapshot(self) -> dict:
         """Serialise the statistics state for the HA storage helper.
@@ -600,6 +622,9 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
                 dt_util.as_utc(self._last_soc_at).isoformat()
                 if self._last_soc_at is not None
                 else None
+            ),
+            "consumption_learner": helper.consumption_learner_to_dict(
+                self._consume_learner
             ),
         }
 
@@ -933,6 +958,27 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             return None
         return value
 
+    def _effective_daily_consumption(self, opts: dict) -> tuple[float, str]:
+        """Daily consumption actually used by the plan: learned or configured.
+
+        With ``auto_daily_consumption`` on and enough observed days, the
+        learned value wins; otherwise the configured value acts as the
+        seed/fallback. Returns ``(pct, source)`` where source is
+        ``"learned"`` or ``"configured"``.
+        """
+        auto = _to_bool(
+            opts.get(CONF_AUTO_DAILY_CONSUMPTION, DEFAULT_AUTO_DAILY_CONSUMPTION),
+            DEFAULT_AUTO_DAILY_CONSUMPTION,
+        )
+        configured = _as_float(
+            opts.get(CONF_DAILY_CONSUMPTION_PCT, DEFAULT_DAILY_CONSUMPTION_PCT),
+            DEFAULT_DAILY_CONSUMPTION_PCT,
+        )
+        learned = helper.learned_daily_consumption(self._consume_learner)
+        if auto and learned is not None:
+            return learned, "learned"
+        return configured, "configured"
+
     def _remembered_soc(
         self, opts: dict, usage_tz: Any
     ) -> tuple[Optional[float], str]:
@@ -966,10 +1012,7 @@ class SmartChargingCoordinator(DataUpdateCoordinator):
             usage_days=str(opts.get(CONF_USAGE_DAYS, DEFAULT_USAGE_DAYS)),
             usage_away_start=str(opts.get(CONF_USAGE_AWAY_START, "")),
             usage_away_end=str(opts.get(CONF_USAGE_AWAY_END, "")),
-            daily_consumption_pct=_as_float(
-                opts.get(CONF_DAILY_CONSUMPTION_PCT, DEFAULT_DAILY_CONSUMPTION_PCT),
-                DEFAULT_DAILY_CONSUMPTION_PCT,
-            ),
+            daily_consumption_pct=self._effective_daily_consumption(opts)[0],
             usage_timezone=usage_tz,
         )
         source = "remembered" if projected >= self._last_soc - 1e-9 else "projected"

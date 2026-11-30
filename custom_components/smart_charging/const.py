@@ -39,6 +39,7 @@ CONF_MIN_SOC = "min_soc"
 CONF_MAX_SOC = "max_soc"
 CONF_BATTERY_CAPACITY_KWH = "battery_capacity_kwh"
 CONF_DAILY_CONSUMPTION_PCT = "daily_consumption_pct"
+CONF_AUTO_DAILY_CONSUMPTION = "auto_daily_consumption"
 CONF_CHARGER_MAX_KW = "charger_max_kw"
 CONF_WEEKLY_FULL_CHARGE = "weekly_full_charge"
 CONF_MIN_DAYS_BETWEEN_FULL = "min_days_between_full"
@@ -59,6 +60,9 @@ DEFAULT_MIN_SOC = 20.0
 DEFAULT_MAX_SOC = 80.0
 DEFAULT_BATTERY_CAPACITY_KWH = 77.0
 DEFAULT_DAILY_CONSUMPTION_PCT = 15.0
+# Learn the daily consumption from SOC drops; the configured value is the
+# seed/fallback until enough days have been observed.
+DEFAULT_AUTO_DAILY_CONSUMPTION = True
 DEFAULT_CHARGER_MAX_KW = 11.0
 DEFAULT_WEEKLY_FULL_CHARGE = False
 DEFAULT_MIN_DAYS_BETWEEN_FULL = 5.0

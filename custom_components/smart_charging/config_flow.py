@@ -31,6 +31,7 @@ from .const import (
     CONF_CHARGER_MODE_SENSOR,
     CONF_CURRENCY,
     CONF_DAILY_CONSUMPTION_PCT,
+    CONF_AUTO_DAILY_CONSUMPTION,
     CONF_MAX_SOC,
     CONF_MAX_DAYS_BETWEEN_FULL,
     CONF_MIN_DAYS_BETWEEN_FULL,
@@ -50,6 +51,7 @@ from .const import (
     DEFAULT_CHARGER_MAX_KW,
     DEFAULT_CURRENCY,
     DEFAULT_DAILY_CONSUMPTION_PCT,
+    DEFAULT_AUTO_DAILY_CONSUMPTION,
     DEFAULT_MAX_SOC,
     DEFAULT_ASSUMED_SOC,
     DEFAULT_MAX_DAYS_BETWEEN_FULL,
@@ -234,6 +236,13 @@ def _params_schema(current: dict[str, Any]) -> vol.Schema:
                 default=_entity_option(current.get(CONF_USAGE_AWAY_END, "")),
             ): selector.TimeSelector(),
             vol.Required(
+                CONF_AUTO_DAILY_CONSUMPTION,
+                default=_as_bool(
+                    current.get(CONF_AUTO_DAILY_CONSUMPTION),
+                    DEFAULT_AUTO_DAILY_CONSUMPTION,
+                ),
+            ): selector.BooleanSelector(),
+            vol.Required(
                 CONF_DAILY_CONSUMPTION_PCT,
                 default=_as_float(
                     current.get(CONF_DAILY_CONSUMPTION_PCT),
@@ -414,6 +423,9 @@ class SmartChargingOptionsFlow(_OptionsFlowBase):
                     ),
                     CONF_DAILY_CONSUMPTION_PCT: entry_data.get(
                         CONF_DAILY_CONSUMPTION_PCT, DEFAULT_DAILY_CONSUMPTION_PCT
+                    ),
+                    CONF_AUTO_DAILY_CONSUMPTION: entry_data.get(
+                        CONF_AUTO_DAILY_CONSUMPTION, DEFAULT_AUTO_DAILY_CONSUMPTION
                     ),
                     CONF_CHARGER_MAX_KW: entry_data.get(
                         CONF_CHARGER_MAX_KW, DEFAULT_CHARGER_MAX_KW
